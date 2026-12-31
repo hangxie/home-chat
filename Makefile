@@ -65,11 +65,27 @@ test: ## Run unit, integration, and widget tests
 
 check: format-check analyze test ## Run formatting check, static analysis, and tests
 
-run-ios: ## Run on connected iOS device or simulator
-	$(FLUTTER) run -d ios $(DART_DEFINES)
+run-ios: ## Run on connected iOS device or simulator (optional DEVICE=<id>)
+	@dev="$(DEVICE)"; \
+	if [ -z "$$dev" ]; then \
+		dev="$$($(FLUTTER) devices --machine | python3 -c "import json,sys; ds=json.load(sys.stdin); print(next((d['id'] for d in ds if d.get('targetPlatform','').startswith('ios')), ''))")"; \
+	fi; \
+	if [ -z "$$dev" ]; then \
+		echo "No iOS device/simulator connected. Launch one with 'flutter emulators --launch apple_ios_simulator' or pass DEVICE=<id>." >&2; \
+		exit 1; \
+	fi; \
+	$(FLUTTER) run -d "$$dev" $(DART_DEFINES)
 
-run-android: ## Run on connected Android device or emulator
-	$(FLUTTER) run -d android $(DART_DEFINES)
+run-android: ## Run on connected Android device or emulator (optional DEVICE=<id>)
+	@dev="$(DEVICE)"; \
+	if [ -z "$$dev" ]; then \
+		dev="$$($(FLUTTER) devices --machine | python3 -c "import json,sys; ds=json.load(sys.stdin); print(next((d['id'] for d in ds if d.get('targetPlatform','').startswith('android')), ''))")"; \
+	fi; \
+	if [ -z "$$dev" ]; then \
+		echo "No Android device/emulator connected. Launch one with 'flutter emulators --launch <id>' or pass DEVICE=<id>." >&2; \
+		exit 1; \
+	fi; \
+	$(FLUTTER) run -d "$$dev" $(DART_DEFINES)
 
 build-ios-sim: ## Build iOS simulator app (no codesign)
 	$(FLUTTER) build ios --simulator --no-codesign $(DART_DEFINES)

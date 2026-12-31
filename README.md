@@ -25,6 +25,8 @@ HomeChat talks directly to your OpenAI-compatible **STT**, **LLM**, and **TTS** 
 ```bash
 make deps           # flutter pub get
 make check          # dart format check, flutter analyze, flutter test
+make run-android    # run on connected Android device or emulator
+make run-ios        # run on connected iOS device or simulator
 make build-ios-sim  # iOS simulator build
 make build-apk      # Android release APK
 ```
@@ -32,7 +34,7 @@ make build-apk      # Android release APK
 You can optionally pre-populate default endpoints or tokens at build/run time using Makefile variables:
 
 ```bash
-make run-ios \
+make run-android \
   STT_URL=https://stt.example/v1 \
   LLM_URL=https://llm.example/v1 \
   TTS_URL=https://tts.example/v1 \
