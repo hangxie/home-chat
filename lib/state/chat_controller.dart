@@ -1,0 +1,835 @@
+import 'dart:async';
+import 'dart:collection';
+
+import 'package:flutter/foundation.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
+
+import '../audio/audio_recorder_service.dart';
+import '../audio/audio_session_manager.dart';
+import '../audio/pcm_audio_player.dart';
+import '../core/constants.dart';
+import '../core/conversation_models.dart';
+import '../core/language_detector.dart';
+import '../core/text_chunker.dart';
+import '../core/vad_detector.dart';
+import '../core/wav_encoder.dart';
+import '../services/http_transport.dart';
+import '../services/llm_service.dart';
+import '../services/settings_store.dart';
+import '../services/stt_service.dart';
+import '../services/tts_service.dart';
+
+/// Abstraction over screen wake-lock so tests don't require platform channels.
+abstract class WakeLockService {
+  Future<void> setEnabled(bool enabled);
+}
+
+class NativeWakeLockService implements WakeLockService {
+  @override
+  Future<void> setEnabled(bool enabled) async {
+    try {
+      await WakelockPlus.toggle(enable: enabled);
+    } catch (_) {
+      // Ignore unsupported environments.
+    }
+  }
+}
+
+class _ActiveTurn {
+  _ActiveTurn({
+    required this.cancelToken,
+    required this.summaryAtStart,
+    required this.startedAt,
+    this.userContent = '',
+    this.recordedBytes,
+    this.releasedAt,
+  });
+
+  final CancelToken cancelToken;
+  final String summaryAtStart;
+  final Stopwatch startedAt;
+  final int? recordedBytes;
+  final DateTime? releasedAt;
+
+  String userContent;
+  String? userEntryId;
+  String reply = '';
+  String? botEntryId;
+  int audioBytes = 0;
+  bool cancelled = false;
+  bool shouldCompact = false;
+  bool finished = false;
+}
+
+/// Central controller for Voice Chat: recording, hands-free VAD, direct STT->LLM->TTS
+/// streaming, barge-in interruption, and background conversation compaction.
+class ChatController extends ChangeNotifier {
+  ChatController({
+    required this._settingsStore,
+    required this._sttService,
+    required this._llmService,
+    required this._ttsService,
+    required this._audioSession,
+    required this._audioCapture,
+    required this._pcmPlayer,
+    WakeLockService? wakeLock,
+    VadConfig vadConfig = const VadConfig(),
+  }) : _wakeLock = wakeLock ?? NativeWakeLockService(),
+       _vad = VadDetector(config: vadConfig);
+
+  final SettingsStore _settingsStore;
+  final SttService _sttService;
+  final LlmService _llmService;
+  final TtsService _ttsService;
+  final AudioSessionConfigurator _audioSession;
+  final AudioCapture _audioCapture;
+  final PcmPlayback _pcmPlayer;
+  final WakeLockService _wakeLock;
+  final VadDetector _vad;
+
+  AppSettings _settings = const AppSettings();
+  List<String> _voices = const [];
+  bool _loadingVoices = false;
+  String? _voicesError;
+
+  final List<ChatLogEntry> _log = [];
+  List<LlmMessage> _history = [];
+  String _summary = '';
+  bool _compacting = false;
+  int _conversationId = 0;
+  int _entryCounter = 0;
+
+  // Audio capture state
+  StreamSubscription<Uint8List>? _micSub;
+  bool _micActive = false;
+  bool _isHandsFree = false;
+  bool _isManualRecording = false;
+  bool _isAutoRecording = false;
+  final List<Uint8List> _utteranceChunks = [];
+  DateTime? _utteranceStartedAt;
+  int _utteranceId = 0;
+  double _meterLevel = 0;
+
+  String _statusText = '';
+  _ActiveTurn? _activeTurn;
+
+  // Public read-only state
+  AppSettings get settings => _settings;
+  List<String> get voices => List.unmodifiable(_voices);
+  bool get loadingVoices => _loadingVoices;
+  String? get voicesError => _voicesError;
+
+  List<ChatLogEntry> get log => List.unmodifiable(_log);
+  List<LlmMessage> get history => List.unmodifiable(_history);
+  String get summary => _summary;
+  bool get isCompacting => _compacting;
+
+  bool get isHandsFree => _isHandsFree;
+  bool get isRecording => _isManualRecording || _isAutoRecording;
+  bool get isAutoRecording => _isAutoRecording;
+  bool get isTurnActive => _activeTurn != null;
+  double get meterLevel => _meterLevel;
+  String get statusText => _statusText;
+
+  /// Load persisted settings and fetch available voices from TTS.
+  Future<void> initialize() async {
+    _settings = await _settingsStore.load();
+    notifyListeners();
+    await refreshVoices(silent: true);
+  }
+
+  /// Persist updated settings and refresh voices if the TTS endpoint or token changed.
+  Future<void> updateSettings(AppSettings next) async {
+    final ttsChanged =
+        next.normalizedTtsUrl != _settings.normalizedTtsUrl ||
+        next.ttsToken != _settings.ttsToken;
+    _settings = next;
+    await _settingsStore.save(next);
+    notifyListeners();
+    if (ttsChanged) {
+      await refreshVoices(silent: true);
+    }
+  }
+
+  /// Query `GET {ttsUrl}/audio/voices` and auto-select a default voice if none is set.
+  Future<void> refreshVoices({bool silent = false}) async {
+    _loadingVoices = true;
+    _voicesError = null;
+    notifyListeners();
+    try {
+      final fetched = await _ttsService.fetchVoices(_settings);
+      _voices = fetched;
+      if (fetched.isNotEmpty &&
+          (_settings.selectedVoice.isEmpty ||
+              !fetched.contains(_settings.selectedVoice))) {
+        _settings = _settings.copyWith(selectedVoice: fetched.first);
+        await _settingsStore.save(_settings);
+      }
+      if (!silent && _statusText.startsWith('Voices unavailable')) {
+        _setIdleStatus();
+      }
+    } catch (e) {
+      _voicesError = e.toString();
+      if (!silent) {
+        _setStatus('Voices unavailable: $e');
+      }
+    } finally {
+      _loadingVoices = false;
+      notifyListeners();
+    }
+  }
+
+  /// Convenience STT call used by Settings to auto-transcribe a voice reference clip.
+  Future<String> transcribeClip(
+    Uint8List audioBytes, {
+    String filename = 'reference.wav',
+    String contentType = 'audio/wav',
+  }) async {
+    final token = CancelToken();
+    final result = await _sttService.transcribe(
+      audioBytes: audioBytes,
+      settings: _settings,
+      cancelToken: token,
+      filename: filename,
+      contentType: contentType,
+    );
+    return result.text;
+  }
+
+  Future<String> testSttConnection(AppSettings candidate) =>
+      _sttService.testConnection(candidate);
+
+  Future<String> testLlmConnection(AppSettings candidate) =>
+      _llmService.testConnection(candidate);
+
+  Future<String> testTtsConnection(AppSettings candidate) =>
+      _ttsService.testConnection(candidate);
+
+  /// Pause or stop continuous mic capture when another flow (like Settings ref recorder) needs it.
+  Future<void> suspendMicrophone() async {
+    if (_isHandsFree) {
+      await toggleHandsFree();
+    } else if (_isManualRecording) {
+      _isManualRecording = false;
+      _utteranceChunks.clear();
+      await _stopMicStream();
+      _setIdleStatus();
+    }
+  }
+
+  /// Start push-to-talk capture (barge-in if assistant is currently speaking/thinking).
+  Future<void> pressTalk() async {
+    if (_isManualRecording) return;
+    await interrupt();
+    final ok = await _ensureMicStream();
+    if (!ok) return;
+
+    _utteranceId++;
+    _vad.resetUtterance();
+    _isAutoRecording = false;
+    _isManualRecording = true;
+    _utteranceChunks.clear();
+    _utteranceStartedAt = DateTime.now();
+    _setStatus('Listening…');
+  }
+
+  /// Finish push-to-talk capture and send the recorded WAV clip to STT.
+  Future<void> releaseTalk() async {
+    if (!_isManualRecording) return;
+    final id = _utteranceId;
+    final startedAt = _utteranceStartedAt;
+    final chunks = List<Uint8List>.of(_utteranceChunks);
+    _isManualRecording = false;
+    _utteranceChunks.clear();
+    _utteranceStartedAt = null;
+    if (!_isHandsFree) {
+      _meterLevel = 0;
+      await _stopMicStream();
+    }
+    notifyListeners();
+
+    final durationSec = startedAt == null
+        ? 0.0
+        : DateTime.now().difference(startedAt).inMilliseconds / 1000.0;
+    if (durationSec < AppConstants.minPushToTalkSeconds || chunks.isEmpty) {
+      _setStatus('Too short; hold while speaking.');
+      return;
+    }
+
+    final wavBytes = encodeWavPcm16(
+      chunks,
+      sampleRate: AppConstants.sttSampleRate,
+    );
+    if (id != _utteranceId) return;
+    unawaited(_runTurn(wavBytes: wavBytes, releasedAt: DateTime.now()));
+  }
+
+  /// Toggle Hands-Free mode with adaptive VAD, 0.3s preroll, and screen wake-lock.
+  Future<void> toggleHandsFree() async {
+    if (!_isHandsFree) {
+      final ok = await _ensureMicStream();
+      if (!ok) return;
+      _isHandsFree = true;
+      _vad.resetAll();
+      await _wakeLock.setEnabled(true);
+      if (_activeTurn == null) _setIdleStatus();
+      notifyListeners();
+    } else {
+      _isHandsFree = false;
+      _isAutoRecording = false;
+      _utteranceChunks.clear();
+      _vad.resetAll();
+      _meterLevel = 0;
+      await _wakeLock.setEnabled(false);
+      if (!_isManualRecording) {
+        await _stopMicStream();
+      }
+      if (_activeTurn == null) _setIdleStatus();
+      notifyListeners();
+    }
+  }
+
+  /// Send a typed text message (interrupts any active turn and speaks the LLM reply).
+  Future<void> sendText(String rawText) async {
+    final text = rawText.trim();
+    if (text.isEmpty) return;
+    await _runTurn(typedText: text);
+  }
+
+  /// Barge-in: cancel in-flight STT/LLM/TTS requests, stop PCM playback immediately,
+  /// and preserve what was spoken so far in the conversation history.
+  Future<void> interrupt() async {
+    final turn = _activeTurn;
+    if (turn != null) {
+      turn.cancelled = true;
+      turn.cancelToken.cancel();
+    }
+    await _pcmPlayer.stop();
+    if (turn != null && _activeTurn == turn) {
+      _finishTurn(turn, interrupted: true);
+    }
+  }
+
+  /// Reset conversation history, summary, and visible chat log.
+  Future<void> newConversation() async {
+    await interrupt();
+    _history = [];
+    _summary = '';
+    _log.clear();
+    _conversationId++;
+    _setIdleStatus();
+    notifyListeners();
+  }
+
+  Future<bool> _ensureMicStream() async {
+    if (_micActive) return true;
+    try {
+      await _audioSession.ensureConfigured();
+      final permitted = await _audioCapture.hasPermission();
+      if (!permitted) {
+        _setStatus('Microphone permission denied.');
+        return false;
+      }
+      final stream = await _audioCapture.startPcmStream(
+        sampleRate: AppConstants.sttSampleRate,
+      );
+      _micActive = true;
+      _micSub = stream.listen(
+        _onMicData,
+        onError: (Object error) {
+          _setStatus('Microphone error: $error');
+        },
+      );
+      return true;
+    } catch (e) {
+      _setStatus('Microphone unavailable: $e');
+      return false;
+    }
+  }
+
+  Future<void> _stopMicStream() async {
+    if (!_micActive) return;
+    _micActive = false;
+    await _micSub?.cancel();
+    _micSub = null;
+    try {
+      await _audioCapture.stop();
+    } catch (_) {
+      // Ignore stop errors if recorder already stopped.
+    }
+  }
+
+  void _onMicData(Uint8List pcmBytes) {
+    if (pcmBytes.isEmpty) return;
+
+    if (_isManualRecording) {
+      _utteranceChunks.add(pcmBytes);
+      final rms = VadDetector.computeRmsPcm16(pcmBytes);
+      _meterLevel = VadDetector.rmsToMeterLevel(rms);
+      notifyListeners();
+      return;
+    }
+
+    if (!_isHandsFree) return;
+
+    final result = _vad.processPcm16(
+      pcmBytes,
+      manualRecording: false,
+      isBotPlaying: _pcmPlayer.isPlaying,
+    );
+
+    if (result.startedSpeech) {
+      // Hands-free onset detected: barge-in and seed utterance with 0.3s preroll.
+      _utteranceId++;
+      _isAutoRecording = true;
+      _utteranceChunks.clear();
+      if (result.prerollPcm != null && result.prerollPcm!.isNotEmpty) {
+        _utteranceChunks.add(result.prerollPcm!);
+      }
+      _utteranceStartedAt = DateTime.now();
+      unawaited(interrupt());
+      _setStatus('Listening…');
+    } else if (_isAutoRecording) {
+      _utteranceChunks.add(pcmBytes);
+    }
+
+    if (result.endedSpeech) {
+      final id = _utteranceId;
+      final chunks = List<Uint8List>.of(_utteranceChunks);
+      _isAutoRecording = false;
+      _utteranceChunks.clear();
+      _utteranceStartedAt = null;
+      if (result.keepUtterance && chunks.isNotEmpty) {
+        final wavBytes = encodeWavPcm16(
+          chunks,
+          sampleRate: AppConstants.sttSampleRate,
+        );
+        if (id == _utteranceId) {
+          unawaited(_runTurn(wavBytes: wavBytes, releasedAt: DateTime.now()));
+        }
+      } else {
+        _setIdleStatus();
+      }
+    }
+
+    if (result.meterLevel != null) {
+      _meterLevel = result.meterLevel!;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _runTurn({
+    Uint8List? wavBytes,
+    DateTime? releasedAt,
+    String? typedText,
+  }) async {
+    await interrupt();
+    try {
+      await _audioSession.ensureConfigured();
+    } catch (_) {
+      // Non-fatal in headless tests or devices where audio session is already active.
+    }
+
+    final cancelToken = CancelToken();
+    final stopwatch = Stopwatch()..start();
+    final turn = _ActiveTurn(
+      cancelToken: cancelToken,
+      summaryAtStart: _summary,
+      startedAt: stopwatch,
+      userContent: typedText ?? '',
+      recordedBytes: wavBytes?.length,
+      releasedAt: releasedAt,
+    );
+    _activeTurn = turn;
+
+    if (typedText != null && typedText.isNotEmpty) {
+      turn.userEntryId = _appendEntry(ChatRole.user, typedText);
+    }
+    _setStatus('Thinking…');
+
+    var timings = const TurnTimings();
+    TokenUsage? usage;
+
+    try {
+      var text = typedText ?? '';
+      String? detectedLanguage;
+
+      // 1. Speech-to-Text (for voice turns)
+      if (wavBytes != null) {
+        try {
+          final sttResult = await _sttService.transcribe(
+            audioBytes: wavBytes,
+            settings: _settings,
+            cancelToken: cancelToken,
+          );
+          if (turn.cancelled || _activeTurn != turn) return;
+
+          final sttSec = _round2(stopwatch.elapsedMilliseconds / 1000.0);
+          timings = timings.copyWith(sttSeconds: sttSec);
+          text = sttResult.text;
+          detectedLanguage = sttResult.language;
+
+          final kb = (wavBytes.length / 1024.0).round();
+          final afterRelease = releasedAt == null
+              ? ''
+              : ', ${(DateTime.now().difference(releasedAt).inMilliseconds / 1000.0).toStringAsFixed(2)}s after release';
+          final meta =
+              'STT ${sttSec.toStringAsFixed(2)}s · ${detectedLanguage ?? '?'} · sent $kb kB wav$afterRelease';
+          turn.userEntryId = _appendEntry(
+            ChatRole.user,
+            text.isEmpty ? '(nothing heard)' : text,
+            meta: meta,
+          );
+          if (text.isEmpty) {
+            turn.userContent = '';
+            _finishTurn(turn, interrupted: false);
+            _setIdleStatus();
+            return;
+          }
+        } on CancelledException {
+          return;
+        } catch (e) {
+          if (turn.cancelled || _activeTurn != turn) return;
+          _appendError('stt', e.toString());
+          _finishTurn(turn, interrupted: false);
+          _setIdleStatus();
+          return;
+        }
+      }
+
+      // 2. Language detection & prompt construction (prefix-cache stable)
+      final replyIn = replyLanguage(text, detected: detectedLanguage);
+      final ttsLanguage = ttsLanguageFor(replyIn);
+      final llmUserContent = buildUserMessage(text, replyIn);
+      turn.userContent = llmUserContent;
+
+      final systemContent = buildSystemMessage(
+        _settings.systemPrompt,
+        _summary,
+      );
+      final messages = <LlmMessage>[
+        LlmMessage(role: ChatRole.system, content: systemContent),
+        ..._history,
+        LlmMessage(role: ChatRole.user, content: llmUserContent),
+      ];
+
+      // Resolve reference audio once per turn if in voice-reference mode.
+      String? resolvedRefAudio;
+      if (_settings.voiceMode == VoiceMode.voiceReference) {
+        resolvedRefAudio = await _settings.resolveRefAudio();
+      }
+
+      // 3. Concurrent LLM streaming -> Sentence Chunker -> Sequential TTS worker
+      final chunkQueue = _AsyncChunkQueue();
+      final ttsDone = _runTtsWorker(
+        turn: turn,
+        chunks: chunkQueue,
+        language: ttsLanguage,
+        resolvedRefAudio: resolvedRefAudio,
+        onFirstAudio: () {
+          if (timings.firstAudioSeconds == null) {
+            timings = timings.copyWith(
+              firstAudioSeconds: _round2(
+                stopwatch.elapsedMilliseconds / 1000.0,
+              ),
+            );
+          }
+        },
+      );
+
+      final chunker = TextChunker();
+      try {
+        await for (final event in _llmService.streamChat(
+          messages: messages,
+          settings: _settings,
+          cancelToken: cancelToken,
+        )) {
+          if (turn.cancelled || _activeTurn != turn) break;
+          if (event is LlmTextDelta) {
+            if (turn.reply.isEmpty) {
+              timings = timings.copyWith(
+                llmFirstTokenSeconds: _round2(
+                  stopwatch.elapsedMilliseconds / 1000.0,
+                ),
+              );
+            }
+            turn.reply += event.delta;
+            if (turn.botEntryId == null) {
+              turn.botEntryId = _appendEntry(ChatRole.assistant, turn.reply);
+            } else {
+              _updateEntry(turn.botEntryId!, text: turn.reply);
+            }
+            for (final chunk in chunker.feed(event.delta)) {
+              chunkQueue.add(chunk);
+            }
+          } else if (event is LlmUsageEvent) {
+            usage = event.usage;
+          }
+        }
+        if (!turn.cancelled && _activeTurn == turn) {
+          for (final chunk in chunker.feed('', isFinal: true)) {
+            chunkQueue.add(chunk);
+          }
+        }
+      } on CancelledException {
+        // Barge-in cancellation; clean up below.
+      } catch (e) {
+        if (!turn.cancelled && _activeTurn == turn) {
+          _appendError('llm', e.toString());
+        }
+      } finally {
+        timings = timings.copyWith(
+          llmDoneSeconds: _round2(stopwatch.elapsedMilliseconds / 1000.0),
+        );
+        chunkQueue.close();
+      }
+
+      await ttsDone;
+      if (turn.cancelled || _activeTurn != turn) return;
+
+      await _pcmPlayer.finishStream();
+      if (turn.cancelled || _activeTurn != turn) return;
+
+      // 4. Finalize metrics & compaction check
+      if (turn.botEntryId != null) {
+        final tokensCaption = usage == null
+            ? ''
+            : ' · prompt ${usage.promptTokens} tokens, ${usage.cachedTokens ?? '?'} cached';
+        final kb = (turn.audioBytes / 1024.0).round();
+        final meta =
+            'first token ${_fmtSec(timings.llmFirstTokenSeconds)}s · '
+            'first audio ${_fmtSec(timings.firstAudioSeconds)}s · '
+            'LLM done ${_fmtSec(timings.llmDoneSeconds)}s · '
+            'pcm $kb kB$tokensCaption';
+        _updateEntry(turn.botEntryId!, meta: meta);
+      }
+
+      turn.shouldCompact =
+          estimateContextSize(messages, turn.reply, usage) >=
+          _settings.contextTokens;
+      _finishTurn(turn, interrupted: false);
+      _setIdleStatus();
+    } on CancelledException {
+      return;
+    } catch (e) {
+      if (!turn.cancelled && _activeTurn == turn) {
+        _setStatus('Error: $e');
+        await interrupt();
+      }
+    }
+  }
+
+  Future<void> _runTtsWorker({
+    required _ActiveTurn turn,
+    required _AsyncChunkQueue chunks,
+    required String language,
+    required String? resolvedRefAudio,
+    required VoidCallback onFirstAudio,
+  }) async {
+    var failed = false;
+    var index = 0;
+
+    while (true) {
+      final chunk = await chunks.next();
+      if (chunk == null) break;
+      if (failed || turn.cancelled || _activeTurn != turn) continue;
+
+      try {
+        await for (final audio in _ttsService.streamSpeech(
+          text: chunk,
+          language: language,
+          settings: _settings,
+          cancelToken: turn.cancelToken,
+          resolvedRefAudio: resolvedRefAudio,
+        )) {
+          if (turn.cancelled || _activeTurn != turn) return;
+          onFirstAudio();
+          turn.audioBytes += audio.pcmBytes.length;
+          _setStatus('Speaking · chunk ${index + 1}');
+          await _pcmPlayer.enqueue(
+            audio.pcmBytes,
+            sampleRate: audio.sampleRate,
+          );
+        }
+        index++;
+      } on CancelledException {
+        return;
+      } catch (e) {
+        failed = true;
+        if (!turn.cancelled && _activeTurn == turn) {
+          _appendError('tts', e.toString());
+        }
+      }
+    }
+  }
+
+  void _finishTurn(_ActiveTurn turn, {required bool interrupted}) {
+    if (turn.finished) return;
+    turn.finished = true;
+    if (_activeTurn == turn) {
+      _activeTurn = null;
+    }
+
+    if (turn.userContent.isNotEmpty) {
+      _history = [
+        ..._history,
+        LlmMessage(role: ChatRole.user, content: turn.userContent),
+      ];
+    }
+    if (turn.reply.isNotEmpty) {
+      _history = [
+        ..._history,
+        LlmMessage(
+          role: ChatRole.assistant,
+          content: turn.reply + (interrupted ? ' …' : ''),
+        ),
+      ];
+    }
+    if (interrupted && turn.botEntryId != null) {
+      final existing = _findEntry(turn.botEntryId!);
+      if (existing != null) {
+        _updateEntry(
+          turn.botEntryId!,
+          meta: '${existing.meta} (interrupted)'.trimLeft(),
+        );
+      }
+    }
+
+    if (turn.shouldCompact && turn.summaryAtStart == _summary) {
+      unawaited(_compactInBackground());
+    }
+    notifyListeners();
+  }
+
+  Future<void> _compactInBackground() async {
+    if (_compacting) return;
+    final pastSnapshot = List<LlmMessage>.of(_history);
+    final keep = keptMessageCount(pastSnapshot);
+    if (keep == pastSnapshot.length) return;
+
+    _compacting = true;
+    notifyListeners();
+    final sentCount = pastSnapshot.length;
+    final convId = _conversationId;
+    final cancelToken = CancelToken();
+
+    try {
+      final systemContent = buildSystemMessage(
+        _settings.systemPrompt,
+        _summary,
+      );
+      final messages = <LlmMessage>[
+        LlmMessage(role: ChatRole.system, content: systemContent),
+        ...pastSnapshot,
+      ];
+      final newSummary = await _llmService.summarize(
+        messages: messages,
+        settings: _settings,
+        cancelToken: cancelToken,
+      );
+      if (convId == _conversationId) {
+        _summary = newSummary;
+        final dropCount = (sentCount - keep).clamp(0, _history.length);
+        _history = _history.sublist(dropCount);
+      }
+    } catch (e) {
+      if (convId == _conversationId) {
+        _setStatus('Compaction failed: $e');
+      }
+    } finally {
+      _compacting = false;
+      notifyListeners();
+    }
+  }
+
+  String _appendEntry(ChatRole role, String text, {String meta = ''}) {
+    final id = 'e_${++_entryCounter}';
+    _log.add(ChatLogEntry(id: id, role: role, text: text, meta: meta));
+    notifyListeners();
+    return id;
+  }
+
+  void _appendError(String stage, String message) {
+    final id = 'e_${++_entryCounter}';
+    _log.add(
+      ChatLogEntry(
+        id: id,
+        role: ChatRole.system,
+        text: '$stage error: $message',
+        isError: true,
+      ),
+    );
+    notifyListeners();
+  }
+
+  ChatLogEntry? _findEntry(String id) {
+    for (final entry in _log) {
+      if (entry.id == id) return entry;
+    }
+    return null;
+  }
+
+  void _updateEntry(String id, {String? text, String? meta}) {
+    final idx = _log.indexWhere((e) => e.id == id);
+    if (idx < 0) return;
+    _log[idx] = _log[idx].copyWith(text: text, meta: meta);
+    notifyListeners();
+  }
+
+  void _setStatus(String text) {
+    if (_statusText == text) return;
+    _statusText = text;
+    notifyListeners();
+  }
+
+  void _setIdleStatus() {
+    _setStatus(_isHandsFree ? 'Hands-free: listening for speech' : '');
+  }
+
+  static double _round2(double value) => (value * 100).roundToDouble() / 100.0;
+
+  static String _fmtSec(double? value) =>
+      value == null ? '-' : value.toStringAsFixed(2);
+
+  @override
+  void dispose() {
+    _activeTurn?.cancelToken.cancel();
+    unawaited(_stopMicStream());
+    unawaited(_wakeLock.setEnabled(false));
+    unawaited(_audioCapture.dispose());
+    unawaited(_pcmPlayer.dispose());
+    super.dispose();
+  }
+}
+
+/// Simple unbounded async FIFO queue connecting LLM sentence chunks to the sequential TTS worker.
+class _AsyncChunkQueue {
+  final Queue<String> _items = Queue<String>();
+  final Queue<Completer<String?>> _waiters = Queue<Completer<String?>>();
+  bool _closed = false;
+
+  void add(String item) {
+    if (_closed) return;
+    if (_waiters.isNotEmpty) {
+      _waiters.removeFirst().complete(item);
+    } else {
+      _items.addLast(item);
+    }
+  }
+
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    while (_waiters.isNotEmpty) {
+      _waiters.removeFirst().complete(null);
+    }
+  }
+
+  Future<String?> next() {
+    if (_items.isNotEmpty) return Future.value(_items.removeFirst());
+    if (_closed) return Future.value(null);
+    final completer = Completer<String?>();
+    _waiters.addLast(completer);
+    return completer.future;
+  }
+}

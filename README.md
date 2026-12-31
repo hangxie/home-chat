@@ -1,17 +1,40 @@
-# home_chat
+# HomeChat
 
-A new Flutter project.
+Flutter voice chat client for Android and iOS with functional parity to [`ray-images/serve/chat`](https://github.com/hangxie/ray-images/tree/main/serve/chat).
 
-## Getting Started
+HomeChat talks directly to your OpenAI-compatible **STT**, **LLM**, and **TTS** endpoints over HTTP/HTTPS rather than going through the `serve_chat.py` proxy.
 
-This project is a starting point for a Flutter application.
+## Features
 
-A few resources to get you started if this is your first Flutter project:
+- **Direct STT → LLM → TTS pipeline**:
+  - **STT**: `POST /v1/audio/transcriptions` (`verbose_json`, 16 kHz mono WAV upload).
+  - **LLM**: `POST /v1/chat/completions` (SSE streaming, `enable_thinking: false`, prompt cache usage reporting, 5xx retry before first token, background conversation compaction).
+  - **TTS**: `GET /v1/audio/voices` and `POST /v1/audio/speech` (SSE 24 kHz 16-bit PCM streaming per sentence chunk, 429/503 busy retry, server voice or zero-shot voice reference cloning via `ref_audio` + `ref_text`).
+- **Voice Chat UX**:
+  - **Hold to talk** (push-to-talk with instant barge-in and `< 0.3 s` short-press guard).
+  - **Hands-free mode** with adaptive energy VAD, 0.3 s preroll ring buffer, higher barge-in thresholds while playing, live audio level meter, hardware acoustic echo cancellation, and screen wake-lock.
+  - **Typed text input** alongside voice turns.
+  - **Per-turn latency & token captions** (STT time/size, first token, first audio, LLM done, PCM bytes, prompt/cached tokens, interrupted marker).
+- **Settings**:
+  - **Server Voice** picker or **Voice Reference** (record a clip in-app, pick an audio file, or enter a URL; optional one-tap STT auto-transcription for `ref_text`; `x_vector_only_mode`; advanced `task_type`, `speed`, `instructions`, `seed`).
+  - **System prompt** editor, `max_tokens`, compaction threshold (`context_tokens`), and summary preview.
+  - **Per-service URLs, models, and Bearer tokens** (tokens stored in device secure storage via Keychain / encrypted Android storage) with connection test buttons.
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+## Development
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+```bash
+make deps           # flutter pub get
+make check          # dart format check, flutter analyze, flutter test
+make build-ios-sim  # iOS simulator build
+make build-apk      # Android release APK
+```
+
+You can optionally pre-populate default endpoints or tokens at build/run time using Makefile variables:
+
+```bash
+make run-ios \
+  STT_URL=https://stt.example/v1 \
+  LLM_URL=https://llm.example/v1 \
+  TTS_URL=https://tts.example/v1 \
+  LLM_MODEL=qwen3.5-9b-q8-uncensored
+```

@@ -1,0 +1,353 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:home_chat/audio/audio_recorder_service.dart';
+import 'package:home_chat/audio/audio_session_manager.dart';
+import 'package:home_chat/audio/pcm_audio_player.dart';
+import 'package:home_chat/core/conversation_models.dart';
+import 'package:home_chat/services/http_transport.dart';
+import 'package:home_chat/services/llm_service.dart';
+import 'package:home_chat/services/settings_store.dart';
+import 'package:home_chat/services/stt_service.dart';
+import 'package:home_chat/services/tts_service.dart';
+import 'package:home_chat/state/chat_controller.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _InMemoryTokenStorage implements TokenStorage {
+  final Map<String, String> _map = {};
+
+  @override
+  Future<String?> read(String key) async => _map[key];
+
+  @override
+  Future<void> write(String key, String value) async => _map[key] = value;
+
+  @override
+  Future<void> delete(String key) async => _map.remove(key);
+}
+
+class _FakeAudioSession implements AudioSessionConfigurator {
+  @override
+  Future<void> ensureConfigured() async {}
+}
+
+class _FakeAudioCapture implements AudioCapture {
+  StreamController<Uint8List>? _controller;
+
+  @override
+  Future<bool> hasPermission() async => true;
+
+  @override
+  Future<Stream<Uint8List>> startPcmStream({int sampleRate = 16000}) async {
+    _controller = StreamController<Uint8List>.broadcast();
+    return _controller!.stream;
+  }
+
+  void emitPcm(Uint8List bytes) {
+    _controller?.add(bytes);
+  }
+
+  @override
+  Future<void> stop() async {
+    await _controller?.close();
+    _controller = null;
+  }
+
+  @override
+  Future<void> dispose() => stop();
+}
+
+class _FakePcmPlayer implements PcmPlayback {
+  final List<Uint8List> playedChunks = [];
+  int stopCount = 0;
+  bool _playing = false;
+
+  @override
+  bool get isPlaying => _playing;
+
+  @override
+  Future<void> enqueue(Uint8List pcmBytes, {int sampleRate = 24000}) async {
+    _playing = true;
+    playedChunks.add(pcmBytes);
+  }
+
+  @override
+  Future<void> finishStream() async {
+    _playing = false;
+  }
+
+  @override
+  Future<void> stop() async {
+    stopCount++;
+    _playing = false;
+  }
+
+  @override
+  Future<void> dispose() => stop();
+}
+
+class _FakeWakeLock implements WakeLockService {
+  bool enabled = false;
+
+  @override
+  Future<void> setEnabled(bool enabled) async {
+    this.enabled = enabled;
+  }
+}
+
+void main() {
+  late HttpServer server;
+  late HttpTransport transport;
+  late _FakeAudioCapture capture;
+  late _FakePcmPlayer player;
+  late _FakeWakeLock wakeLock;
+  late ChatController controller;
+
+  bool pauseMidLlm = false;
+  Completer<void>? llmGate;
+  int promptTokens = 100;
+  int summarizeCalls = 0;
+
+  setUp(() async {
+    pauseMidLlm = false;
+    llmGate = null;
+    promptTokens = 100;
+    summarizeCalls = 0;
+
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final store = SettingsStore(
+      preferences: prefs,
+      tokenStorage: _InMemoryTokenStorage(),
+    );
+
+    server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((req) async {
+      final path = req.uri.path;
+      final raw = await req.fold<List<int>>([], (a, b) => a..addAll(b));
+
+      if (path == '/v1/audio/voices') {
+        req.response
+          ..statusCode = 200
+          ..headers.contentType = ContentType.json
+          ..write(
+            jsonEncode({
+              'voices': ['vivian'],
+            }),
+          );
+        await req.response.close();
+        return;
+      }
+
+      if (path == '/v1/audio/transcriptions') {
+        req.response
+          ..statusCode = 200
+          ..headers.contentType = ContentType.json
+          ..write(
+            jsonEncode({'text': 'How is the weather?', 'language': 'en'}),
+          );
+        await req.response.close();
+        return;
+      }
+
+      if (path == '/v1/chat/completions') {
+        final body = jsonDecode(utf8.decode(raw)) as Map<String, dynamic>;
+        if (body['stream'] != true) {
+          summarizeCalls++;
+          req.response
+            ..statusCode = 200
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode({
+                'choices': [
+                  {
+                    'message': {
+                      'role': 'assistant',
+                      'content': 'Earlier weather chat.',
+                    },
+                  },
+                ],
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+        req.response
+          ..statusCode = 200
+          ..bufferOutput = false
+          ..headers.set(HttpHeaders.contentTypeHeader, 'text/event-stream');
+        req.response.write(
+          'data: ${jsonEncode({
+            'choices': [
+              {
+                'delta': {'content': 'It is sunny today. '},
+              },
+            ],
+          })}\n\n',
+        );
+        await req.response.flush();
+        if (pauseMidLlm) {
+          llmGate = Completer<void>();
+          await llmGate!.future.timeout(
+            const Duration(seconds: 2),
+            onTimeout: () {},
+          );
+        }
+        try {
+          req.response.write(
+            'data: ${jsonEncode({
+              'choices': [
+                {
+                  'delta': {'content': 'Enjoy your walk!'},
+                },
+              ],
+            })}\n\n',
+          );
+          req.response.write(
+            'data: ${jsonEncode({
+              'choices': [],
+              'usage': {
+                'prompt_tokens': promptTokens,
+                'completion_tokens': 20,
+                'prompt_tokens_details': {'cached_tokens': 64},
+              },
+            })}\n\n',
+          );
+          req.response.write('data: [DONE]\n\n');
+          await req.response.close();
+        } catch (_) {}
+        return;
+      }
+
+      if (path == '/v1/audio/speech') {
+        req.response
+          ..statusCode = 200
+          ..bufferOutput = false
+          ..headers.set(HttpHeaders.contentTypeHeader, 'text/event-stream');
+        final pcm = Uint8List.fromList(List<int>.filled(64, 1));
+        req.response.write(
+          'data: ${jsonEncode({'type': 'speech.audio.delta', 'audio': base64Encode(pcm)})}\n\n',
+        );
+        req.response.write(
+          'data: ${jsonEncode({'type': 'speech.audio.done'})}\n\n',
+        );
+        await req.response.close();
+        return;
+      }
+
+      req.response.statusCode = 404;
+      await req.response.close();
+    });
+
+    final baseUrl = 'http://${server.address.host}:${server.port}/v1';
+    transport = HttpTransport();
+    capture = _FakeAudioCapture();
+    player = _FakePcmPlayer();
+    wakeLock = _FakeWakeLock();
+
+    controller = ChatController(
+      settingsStore: store,
+      sttService: SttService(transport),
+      llmService: LlmService(transport),
+      ttsService: TtsService(transport),
+      audioSession: _FakeAudioSession(),
+      audioCapture: capture,
+      pcmPlayer: player,
+      wakeLock: wakeLock,
+    );
+    await controller.updateSettings(
+      AppSettings(
+        sttUrl: baseUrl,
+        llmUrl: baseUrl,
+        ttsUrl: baseUrl,
+        selectedVoice: 'vivian',
+        contextTokens: 500,
+      ),
+    );
+  });
+
+  tearDown(() async {
+    controller.dispose();
+    transport.close(force: true);
+    await server.close(force: true);
+  });
+
+  test(
+    'sendText runs LLM -> Chunker -> TTS -> PCM playback and records metrics',
+    () async {
+      await controller.sendText('Hello');
+
+      expect(controller.log.length, 2);
+      expect(controller.log[0].role, ChatRole.user);
+      expect(controller.log[0].text, 'Hello');
+      expect(controller.log[1].role, ChatRole.assistant);
+      expect(controller.log[1].text, 'It is sunny today. Enjoy your walk!');
+      expect(controller.log[1].meta, contains('prompt 100 tokens, 64 cached'));
+      expect(controller.log[1].meta, contains('pcm'));
+      expect(player.playedChunks.length, 2); // Two sentences synthesized
+      expect(controller.history.length, 2);
+    },
+  );
+
+  test('interrupt() barges in, stops playback, and preserves partial reply with ellipsis', () async {
+    pauseMidLlm = true;
+    final turnFuture = controller.sendText('Tell me a story');
+
+    // Wait until the first delta reaches the UI.
+    while (controller.log.length < 2) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    await controller.interrupt();
+    llmGate?.complete();
+    await turnFuture;
+
+    expect(player.stopCount, greaterThanOrEqualTo(1));
+    expect(controller.log[1].meta, contains('(interrupted)'));
+    expect(controller.history.last.content, endsWith(' …'));
+  });
+
+  test(
+    'background compaction folds older turns while keeping latest 4 messages',
+    () async {
+      // Run 3 turns (6 messages) with the 3rd exceeding contextTokens (500).
+      await controller.sendText('Turn 1');
+      await controller.sendText('Turn 2');
+      promptTokens = 600;
+      await controller.sendText('Turn 3');
+
+      // Wait for background compaction to complete.
+      for (var i = 0; i < 40 && controller.summary.isEmpty; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+
+      expect(summarizeCalls, 1);
+      expect(controller.summary, 'Earlier weather chat.');
+      expect(controller.history.length, 4);
+    },
+  );
+
+  test(
+    'toggleHandsFree enables wake-lock and newConversation resets state',
+    () async {
+      await controller.toggleHandsFree();
+      expect(controller.isHandsFree, isTrue);
+      expect(wakeLock.enabled, isTrue);
+      expect(controller.statusText, 'Hands-free: listening for speech');
+
+      await controller.sendText('Hi');
+      expect(controller.log, isNotEmpty);
+
+      await controller.newConversation();
+      expect(controller.log, isEmpty);
+      expect(controller.history, isEmpty);
+      expect(controller.summary, isEmpty);
+
+      await controller.toggleHandsFree();
+      expect(controller.isHandsFree, isFalse);
+      expect(wakeLock.enabled, isFalse);
+    },
+  );
+}

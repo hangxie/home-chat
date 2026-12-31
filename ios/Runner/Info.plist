@@ -7,7 +7,16 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Home Chat</string>
+	<string>HomeChat</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>HomeChat uses the microphone for push-to-talk, hands-free voice chat, and recording voice references.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>HomeChat connects to your local STT, LLM, and TTS services on the network.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>

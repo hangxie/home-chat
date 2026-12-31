@@ -1,30 +1,146 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
+import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:material_ui/material_ui.dart';
-
+import 'package:home_chat/audio/audio_recorder_service.dart';
+import 'package:home_chat/audio/audio_session_manager.dart';
+import 'package:home_chat/audio/pcm_audio_player.dart';
 import 'package:home_chat/main.dart';
+import 'package:home_chat/services/http_transport.dart';
+import 'package:home_chat/services/llm_service.dart';
+import 'package:home_chat/services/settings_store.dart';
+import 'package:home_chat/services/stt_service.dart';
+import 'package:home_chat/services/tts_service.dart';
+import 'package:home_chat/state/chat_controller.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _MemTokens implements TokenStorage {
+  final Map<String, String> _store = {};
+
+  @override
+  Future<void> delete(String key) async => _store.remove(key);
+
+  @override
+  Future<String?> read(String key) async => _store[key];
+
+  @override
+  Future<void> write(String key, String value) async => _store[key] = value;
+}
+
+class _NoopSession implements AudioSessionConfigurator {
+  @override
+  Future<void> ensureConfigured() async {}
+}
+
+class _NoopCapture implements AudioCapture {
+  @override
+  Future<void> dispose() async {}
+
+  @override
+  Future<bool> hasPermission() async => true;
+
+  @override
+  Future<Stream<Uint8List>> startPcmStream({int sampleRate = 16000}) async =>
+      const Stream<Uint8List>.empty();
+
+  @override
+  Future<void> stop() async {}
+}
+
+class _NoopPlayer implements PcmPlayback {
+  @override
+  bool get isPlaying => false;
+
+  @override
+  Future<void> dispose() async {}
+
+  @override
+  Future<void> enqueue(Uint8List pcmBytes, {int sampleRate = 24000}) async {}
+
+  @override
+  Future<void> finishStream() async {}
+
+  @override
+  Future<void> stop() async {}
+}
+
+class _NoopWakeLock implements WakeLockService {
+  @override
+  Future<void> setEnabled(bool enabled) async {}
+}
 
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(const MyApp());
+  testWidgets(
+    'HomeChat renders chat controls and opens Settings with voice reference options',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final store = SettingsStore(
+        preferences: prefs,
+        tokenStorage: _MemTokens(),
+      );
+      final transport = HttpTransport();
+      final controller = ChatController(
+        settingsStore: store,
+        sttService: SttService(transport),
+        llmService: LlmService(transport),
+        ttsService: TtsService(transport),
+        audioSession: _NoopSession(),
+        audioCapture: _NoopCapture(),
+        pcmPlayer: _NoopPlayer(),
+        wakeLock: _NoopWakeLock(),
+      );
 
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
+      await tester.pumpWidget(HomeChatApp(controller: controller));
 
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
-    await tester.pump();
+      expect(find.text('HomeChat'), findsOneWidget);
+      expect(find.byKey(const Key('hold_to_talk_button')), findsOneWidget);
+      expect(find.byKey(const Key('handsfree_button')), findsOneWidget);
+      expect(find.byKey(const Key('chat_text_input')), findsOneWidget);
 
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
-  });
+      // Toggle hands-free on and verify status text updates.
+      await tester.tap(find.byKey(const Key('handsfree_button')));
+      await tester.pump();
+      expect(find.text('Hands-free: listening for speech'), findsOneWidget);
+
+      // Open Settings screen.
+      await tester.tap(find.byKey(const Key('settings_button')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Settings'), findsOneWidget);
+      expect(find.byKey(const Key('system_prompt_input')), findsOneWidget);
+
+      // Switch to Voice Reference mode and verify cloning fields appear.
+      await tester.tap(find.text('Voice Reference'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('record_ref_button')), findsOneWidget);
+      expect(find.byKey(const Key('pick_ref_button')), findsOneWidget);
+      expect(find.byKey(const Key('ref_text_input')), findsOneWidget);
+
+      // Scroll to the custom system prompt field, enter text, and save back to chat screen.
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('system_prompt_input')),
+        200,
+        scrollable: find
+            .descendant(
+              of: find.byType(ListView),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      await tester.enterText(
+        find.byKey(const Key('system_prompt_input')),
+        'Speak like a pirate.',
+      );
+      await tester.tap(find.byKey(const Key('save_settings_button')));
+      await tester.pumpAndSettle();
+
+      expect(controller.settings.systemPrompt, 'Speak like a pirate.');
+      expect(controller.settings.voiceMode, VoiceMode.voiceReference);
+
+      controller.dispose();
+      transport.close(force: true);
+    },
+  );
 }
