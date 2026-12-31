@@ -91,6 +91,9 @@ class ChatController extends ChangeNotifier {
   List<String> _voices = const [];
   bool _loadingVoices = false;
   String? _voicesError;
+  List<String> _llmModels = const [];
+  bool _loadingLlmModels = false;
+  String? _llmModelsError;
 
   final List<ChatLogEntry> _log = [];
   List<LlmMessage> _history = [];
@@ -120,6 +123,9 @@ class ChatController extends ChangeNotifier {
   List<String> get voices => List.unmodifiable(_voices);
   bool get loadingVoices => _loadingVoices;
   String? get voicesError => _voicesError;
+  List<String> get llmModels => List.unmodifiable(_llmModels);
+  bool get loadingLlmModels => _loadingLlmModels;
+  String? get llmModelsError => _llmModelsError;
 
   List<ChatLogEntry> get log => List.unmodifiable(_log);
   List<LlmMessage> get history => List.unmodifiable(_history);
@@ -133,23 +139,55 @@ class ChatController extends ChangeNotifier {
   double get meterLevel => _meterLevel;
   String get statusText => _statusText;
 
-  /// Load persisted settings and fetch available voices from TTS.
+  /// Load persisted settings and fetch available voices and LLM models.
   Future<void> initialize() async {
     _settings = await _settingsStore.load();
     notifyListeners();
-    await refreshVoices(silent: true);
+    await Future.wait([
+      refreshVoices(silent: true),
+      refreshLlmModels(silent: true),
+    ]);
   }
 
-  /// Persist updated settings and refresh voices if the TTS endpoint or token changed.
+  /// Persist updated settings and refresh voices / models if endpoints or tokens changed.
   Future<void> updateSettings(AppSettings next) async {
     final ttsChanged =
         next.normalizedTtsUrl != _settings.normalizedTtsUrl ||
         next.ttsToken != _settings.ttsToken;
+    final llmChanged =
+        next.normalizedLlmUrl != _settings.normalizedLlmUrl ||
+        next.llmToken != _settings.llmToken;
     _settings = next;
     await _settingsStore.save(next);
     notifyListeners();
-    if (ttsChanged) {
-      await refreshVoices(silent: true);
+    await Future.wait([
+      if (ttsChanged) refreshVoices(silent: true),
+      if (llmChanged) refreshLlmModels(silent: true),
+    ]);
+  }
+
+  /// Query `GET {llmUrl}/models` and auto-select the first model if unset or missing.
+  Future<void> refreshLlmModels({bool silent = false}) async {
+    _loadingLlmModels = true;
+    _llmModelsError = null;
+    notifyListeners();
+    try {
+      final fetched = await _llmService.fetchModels(_settings);
+      _llmModels = fetched;
+      if (fetched.isNotEmpty &&
+          (_settings.llmModel.trim().isEmpty ||
+              !fetched.contains(_settings.llmModel.trim()))) {
+        _settings = _settings.copyWith(llmModel: fetched.first);
+        await _settingsStore.save(_settings);
+      }
+    } catch (e) {
+      _llmModelsError = e.toString();
+      if (!silent) {
+        _setStatus('LLM models unavailable: $e');
+      }
+    } finally {
+      _loadingLlmModels = false;
+      notifyListeners();
     }
   }
 
@@ -515,6 +553,12 @@ class ChatController extends ChangeNotifier {
           _setIdleStatus();
           return;
         }
+      }
+
+      // Ensure we have a valid LLM model (auto-discover from /models if blank).
+      if (_settings.llmModel.trim().isEmpty) {
+        await refreshLlmModels(silent: true);
+        if (turn.cancelled || _activeTurn != turn) return;
       }
 
       // 2. Language detection & prompt construction (prefix-cache stable)

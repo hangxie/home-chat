@@ -210,18 +210,24 @@ class LlmService {
     return content.trim();
   }
 
-  /// Verify LLM connectivity via `GET {llmUrl}/models`.
-  Future<String> testConnection(AppSettings settings) async {
+  /// Fetch available model IDs from `GET {llmUrl}/models`.
+  Future<List<String>> fetchModels(AppSettings settings) async {
     final uri = Uri.parse('${settings.normalizedLlmUrl}/models');
     final body = await _transport.getJson('LLM', uri, token: settings.llmToken);
-    if (body is Map<String, dynamic> && body['data'] is List) {
-      final ids = (body['data'] as List)
-          .whereType<Map<String, dynamic>>()
-          .map((m) => m['id']?.toString() ?? '')
-          .where((id) => id.isNotEmpty)
-          .toList();
-      if (ids.isNotEmpty) return 'OK (${ids.join(', ')})';
+    if (body is! Map<String, dynamic> || body['data'] is! List) {
+      throw const BackendException('LLM', 200, 'LLM /models missing data list');
     }
+    return (body['data'] as List)
+        .whereType<Map<String, dynamic>>()
+        .map((m) => m['id']?.toString() ?? '')
+        .where((id) => id.isNotEmpty)
+        .toList();
+  }
+
+  /// Verify LLM connectivity via `GET {llmUrl}/models`.
+  Future<String> testConnection(AppSettings settings) async {
+    final ids = await fetchModels(settings);
+    if (ids.isNotEmpty) return 'OK (${ids.join(', ')})';
     return 'OK';
   }
 

@@ -384,7 +384,7 @@ class _EmptyChatHint extends StatelessWidget {
             ),
             const SizedBox(height: 8),
             Text(
-              'Voice: ${settings.voiceSummary} · Model: ${settings.llmModel}',
+              'Voice: ${settings.voiceSummary} · Model: ${settings.llmModel.trim().isEmpty ? '(auto)' : settings.llmModel}',
               textAlign: TextAlign.center,
               style: theme.textTheme.bodySmall?.copyWith(
                 color: colorScheme.onSurfaceVariant,

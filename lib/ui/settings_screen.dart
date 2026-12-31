@@ -202,8 +202,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
         result = await _controller.testSttConnection(draft);
       } else if (name == 'LLM') {
         result = await _controller.testLlmConnection(draft);
+        await _controller.updateSettings(draft);
+        await _controller.refreshLlmModels(silent: true);
+        if (mounted && _controller.settings.llmModel.isNotEmpty) {
+          _llmModelCtrl.text = _controller.settings.llmModel;
+        }
       } else {
         result = await _controller.testTtsConnection(draft);
+        await _controller.updateSettings(draft);
+        await _controller.refreshVoices(silent: true);
+        if (mounted && _controller.settings.selectedVoice.isNotEmpty) {
+          _selectedVoice = _controller.settings.selectedVoice;
+        }
       }
     } catch (e) {
       result = 'Failed: $e';
@@ -783,6 +793,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 testing: _testingLlm,
                 testStatus: _llmTestStatus,
                 onTest: () => _testService('LLM'),
+                availableModels: _controller.llmModels,
+                loadingModels: _controller.loadingLlmModels,
+                modelsError: _controller.llmModelsError,
+                onRefreshModels: () async {
+                  await _controller.updateSettings(_buildDraftSettings());
+                  await _controller.refreshLlmModels(silent: true);
+                  if (mounted && _controller.settings.llmModel.isNotEmpty) {
+                    setState(
+                      () => _llmModelCtrl.text = _controller.settings.llmModel,
+                    );
+                  }
+                },
+                onSelectModel: (model) =>
+                    setState(() => _llmModelCtrl.text = model),
               ),
               const SizedBox(height: 12),
               _BackendCard(
@@ -818,6 +842,11 @@ class _BackendCard extends StatelessWidget {
     required this.testing,
     required this.testStatus,
     required this.onTest,
+    this.availableModels = const [],
+    this.loadingModels = false,
+    this.modelsError,
+    this.onRefreshModels,
+    this.onSelectModel,
   });
 
   final String title;
@@ -830,11 +859,22 @@ class _BackendCard extends StatelessWidget {
   final bool testing;
   final String? testStatus;
   final VoidCallback onTest;
+  final List<String> availableModels;
+  final bool loadingModels;
+  final String? modelsError;
+  final VoidCallback? onRefreshModels;
+  final ValueChanged<String>? onSelectModel;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final isError = testStatus?.startsWith('Failed') ?? false;
+    final currentModel = modelController.text.trim();
+    final dropdownItems = <String>[
+      ...availableModels,
+      if (currentModel.isNotEmpty && !availableModels.contains(currentModel))
+        currentModel,
+    ];
 
     return Card(
       margin: EdgeInsets.zero,
@@ -877,15 +917,73 @@ class _BackendCard extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 10),
-            TextField(
-              controller: modelController,
-              autocorrect: false,
-              decoration: const InputDecoration(
-                labelText: 'Model',
-                border: OutlineInputBorder(),
-                isDense: true,
-              ),
+            Row(
+              children: [
+                Expanded(
+                  child: availableModels.isNotEmpty && onSelectModel != null
+                      ? DropdownButtonFormField<String>(
+                          key: ValueKey('models_${dropdownItems.join(',')}'),
+                          initialValue: currentModel.isNotEmpty
+                              ? currentModel
+                              : dropdownItems.first,
+                          isExpanded: true,
+                          decoration: const InputDecoration(
+                            labelText: 'Model',
+                            border: OutlineInputBorder(),
+                            isDense: true,
+                          ),
+                          items: [
+                            for (final model in dropdownItems)
+                              DropdownMenuItem(
+                                value: model,
+                                child: Text(
+                                  model,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                          ],
+                          onChanged: (value) {
+                            if (value != null) onSelectModel!(value);
+                          },
+                        )
+                      : TextField(
+                          controller: modelController,
+                          autocorrect: false,
+                          decoration: InputDecoration(
+                            labelText: 'Model',
+                            hintText: onRefreshModels != null
+                                ? 'Auto-detected from /models'
+                                : null,
+                            border: const OutlineInputBorder(),
+                            isDense: true,
+                          ),
+                        ),
+                ),
+                if (onRefreshModels != null) ...[
+                  const SizedBox(width: 8),
+                  IconButton.filledTonal(
+                    tooltip: 'Fetch models from /models',
+                    onPressed: loadingModels ? null : onRefreshModels,
+                    icon: loadingModels
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.refresh),
+                  ),
+                ],
+              ],
             ),
+            if (modelsError != null && testStatus == null) ...[
+              const SizedBox(height: 6),
+              Text(
+                modelsError!,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.error,
+                ),
+              ),
+            ],
             const SizedBox(height: 10),
             TextField(
               controller: tokenController,

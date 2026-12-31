@@ -55,7 +55,7 @@ class AppConstants {
   );
   static const String defaultLlmModel = String.fromEnvironment(
     'LLM_MODEL',
-    defaultValue: 'qwen3.5-9b-q8-uncensored',
+    defaultValue: '',
   );
   static const String defaultTtsUrl = String.fromEnvironment(
     'TTS_URL',

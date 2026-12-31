@@ -133,6 +133,22 @@ void main() {
       final path = req.uri.path;
       final raw = await req.fold<List<int>>([], (a, b) => a..addAll(b));
 
+      if (path == '/v1/models') {
+        req.response
+          ..statusCode = 200
+          ..headers.contentType = ContentType.json
+          ..write(
+            jsonEncode({
+              'data': [
+                {'id': 'served-qwen-model'},
+                {'id': 'backup-model'},
+              ],
+            }),
+          );
+        await req.response.close();
+        return;
+      }
+
       if (path == '/v1/audio/voices') {
         req.response
           ..statusCode = 200
@@ -369,5 +385,24 @@ void main() {
 
     expect(controller.isRecording, isFalse);
     expect(controller.statusText, 'Microphone ready — hold to talk.');
+  });
+
+  test('refreshLlmModels fetches /models and auto-selects when current model is missing', () async {
+    expect(controller.llmModels, ['served-qwen-model', 'backup-model']);
+    expect(controller.settings.llmModel, 'served-qwen-model');
+
+    // Explicit valid selection is preserved across refresh.
+    await controller.updateSettings(
+      controller.settings.copyWith(llmModel: 'backup-model'),
+    );
+    await controller.refreshLlmModels(silent: true);
+    expect(controller.settings.llmModel, 'backup-model');
+
+    // Non-existent model falls back to the first served model.
+    await controller.updateSettings(
+      controller.settings.copyWith(llmModel: 'deleted-model'),
+    );
+    await controller.refreshLlmModels(silent: true);
+    expect(controller.settings.llmModel, 'served-qwen-model');
   });
 }
