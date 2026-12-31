@@ -105,6 +105,8 @@ class ChatController extends ChangeNotifier {
   bool _isHandsFree = false;
   bool _isManualRecording = false;
   bool _isAutoRecording = false;
+  bool _talkPressed = false;
+  bool _startingManualRecording = false;
   final List<Uint8List> _utteranceChunks = [];
   DateTime? _utteranceStartedAt;
   int _utteranceId = 0;
@@ -219,22 +221,40 @@ class ChatController extends ChangeNotifier {
 
   /// Start push-to-talk capture (barge-in if assistant is currently speaking/thinking).
   Future<void> pressTalk() async {
-    if (_isManualRecording) return;
-    await interrupt();
-    final ok = await _ensureMicStream();
-    if (!ok) return;
+    _talkPressed = true;
+    if (_isManualRecording || _startingManualRecording) return;
+    _startingManualRecording = true;
+    try {
+      await interrupt();
+      if (!_talkPressed) return;
 
-    _utteranceId++;
-    _vad.resetUtterance();
-    _isAutoRecording = false;
-    _isManualRecording = true;
-    _utteranceChunks.clear();
-    _utteranceStartedAt = DateTime.now();
-    _setStatus('Listening…');
+      final ok = await _ensureMicStream();
+      if (!ok) return;
+
+      if (!_talkPressed) {
+        // User released or OS permission dialog cancelled the pointer while starting.
+        if (!_isHandsFree) {
+          await _stopMicStream();
+        }
+        _setStatus('Microphone ready — hold to talk.');
+        return;
+      }
+
+      _utteranceId++;
+      _vad.resetUtterance();
+      _isAutoRecording = false;
+      _isManualRecording = true;
+      _utteranceChunks.clear();
+      _utteranceStartedAt = DateTime.now();
+      _setStatus('Listening…');
+    } finally {
+      _startingManualRecording = false;
+    }
   }
 
   /// Finish push-to-talk capture and send the recorded WAV clip to STT.
   Future<void> releaseTalk() async {
+    _talkPressed = false;
     if (!_isManualRecording) return;
     final id = _utteranceId;
     final startedAt = _utteranceStartedAt;

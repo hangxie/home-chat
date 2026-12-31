@@ -87,6 +87,7 @@ class HttpTransport {
   }) async {
     cancelToken?.throwIfCancelled();
     final request = await _client.getUrl(uri).timeout(timeout);
+    request.followRedirects = false;
     _applyHeaders(request, token: token);
 
     void onCancel() => request.abort(const CancelledException());
@@ -99,10 +100,18 @@ class HttpTransport {
         throw BackendException(
           service,
           response.statusCode,
-          extractErrorDetail(body, response.statusCode),
+          _describeHttpError(response, body),
         );
       }
-      return jsonDecode(body);
+      try {
+        return jsonDecode(body);
+      } on FormatException {
+        throw BackendException(
+          service,
+          response.statusCode,
+          'unexpected non-JSON response (check URL and Bearer token)',
+        );
+      }
     } on CancelledException {
       rethrow;
     } on HttpException catch (e) {
@@ -131,6 +140,7 @@ class HttpTransport {
   }) async {
     cancelToken?.throwIfCancelled();
     final request = await _client.postUrl(uri).timeout(timeout);
+    request.followRedirects = false;
     _applyHeaders(request, token: token, contentType: contentType);
     request.contentLength = bodyBytes.length;
 
@@ -145,7 +155,7 @@ class HttpTransport {
         throw BackendException(
           service,
           response.statusCode,
-          extractErrorDetail(detail, response.statusCode),
+          _describeHttpError(response, detail),
         );
       }
       return response;
@@ -216,6 +226,21 @@ class HttpTransport {
       }
     }
     return utf8.decode(chunks, allowMalformed: true);
+  }
+
+  static String _describeHttpError(HttpClientResponse response, String body) {
+    final code = response.statusCode;
+    if (code >= 300 && code < 400) {
+      final location = response.headers.value(HttpHeaders.locationHeader);
+      return location == null
+          ? 'Redirected (check URL and Bearer token)'
+          : 'Redirected to $location (check Bearer token)';
+    }
+    final detail = extractErrorDetail(body, code);
+    if (code == 401 || code == 403) {
+      return '$detail (check Bearer token in Settings)';
+    }
+    return detail;
   }
 
   static String extractErrorDetail(String raw, int statusCode) {

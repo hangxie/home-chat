@@ -36,9 +36,13 @@ class _FakeAudioSession implements AudioSessionConfigurator {
 
 class _FakeAudioCapture implements AudioCapture {
   StreamController<Uint8List>? _controller;
+  Completer<bool>? permissionGate;
 
   @override
-  Future<bool> hasPermission() async => true;
+  Future<bool> hasPermission() async {
+    if (permissionGate != null) return permissionGate!.future;
+    return true;
+  }
 
   @override
   Future<Stream<Uint8List>> startPcmStream({int sampleRate = 16000}) async {
@@ -350,4 +354,20 @@ void main() {
       expect(wakeLock.enabled, isFalse);
     },
   );
+
+  test('pressTalk does not stick recording when pointer cancels during permission dialog', () async {
+    capture.permissionGate = Completer<bool>();
+    final pressFuture = controller.pressTalk();
+
+    // Simulate Android permission dialog triggering onPointerCancel -> releaseTalk().
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    await controller.releaseTalk();
+
+    // User grants permission in the OS dialog.
+    capture.permissionGate!.complete(true);
+    await pressFuture;
+
+    expect(controller.isRecording, isFalse);
+    expect(controller.statusText, 'Microphone ready — hold to talk.');
+  });
 }

@@ -85,112 +85,135 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _showQuickVoicePicker() async {
-    final voices = _controller.voices;
-    final settings = _controller.settings;
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
       builder: (sheetContext) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
+        return ListenableBuilder(
+          listenable: _controller,
+          builder: (context, _) {
+            final voices = _controller.voices;
+            final settings = _controller.settings;
+            final theme = Theme.of(sheetContext);
+
+            return SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Text(
-                      'Voice',
-                      style: Theme.of(sheetContext).textTheme.titleMedium,
+                    Row(
+                      children: [
+                        Text('Voice', style: theme.textTheme.titleMedium),
+                        const Spacer(),
+                        TextButton.icon(
+                          onPressed: () {
+                            Navigator.of(sheetContext).pop();
+                            _openSettings();
+                          },
+                          icon: const Icon(Icons.tune, size: 18),
+                          label: const Text('Voice Reference / Settings'),
+                        ),
+                      ],
                     ),
-                    const Spacer(),
-                    TextButton.icon(
-                      onPressed: () {
-                        Navigator.of(sheetContext).pop();
-                        _openSettings();
-                      },
-                      icon: const Icon(Icons.tune, size: 18),
-                      label: const Text('Voice Reference / Settings'),
+                    const SizedBox(height: 8),
+                    if (settings.hasRefAudio)
+                      ListTile(
+                        leading: Icon(
+                          settings.voiceMode == VoiceMode.voiceReference
+                              ? Icons.radio_button_checked
+                              : Icons.radio_button_off,
+                        ),
+                        title: const Text('Custom Voice Reference'),
+                        subtitle: Text(
+                          settings.refText.trim().isEmpty
+                              ? settings.voiceSummary
+                              : settings.refText.trim(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        onTap: () {
+                          Navigator.of(sheetContext).pop();
+                          _controller.updateSettings(
+                            settings.copyWith(
+                              voiceMode: VoiceMode.voiceReference,
+                            ),
+                          );
+                        },
+                      ),
+                    if (_controller.voicesError != null)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Text(
+                          _controller.voicesError!,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: theme.colorScheme.error,
+                          ),
+                        ),
+                      ),
+                    if (voices.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Text(
+                          'No server voices loaded. Check TTS URL and Bearer token in Settings, or tap Refresh.',
+                          style: theme.textTheme.bodySmall,
+                        ),
+                      )
+                    else
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 280),
+                        child: ListView.builder(
+                          shrinkWrap: true,
+                          itemCount: voices.length,
+                          itemBuilder: (context, index) {
+                            final voice = voices[index];
+                            final selected =
+                                settings.voiceMode == VoiceMode.serverVoice &&
+                                settings.selectedVoice == voice;
+                            return ListTile(
+                              leading: Icon(
+                                selected
+                                    ? Icons.radio_button_checked
+                                    : Icons.radio_button_off,
+                              ),
+                              title: Text(voice),
+                              onTap: () {
+                                Navigator.of(sheetContext).pop();
+                                _controller.updateSettings(
+                                  settings.copyWith(
+                                    voiceMode: VoiceMode.serverVoice,
+                                    selectedVoice: voice,
+                                  ),
+                                );
+                              },
+                            );
+                          },
+                        ),
+                      ),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton.icon(
+                        onPressed: _controller.loadingVoices
+                            ? null
+                            : _controller.refreshVoices,
+                        icon: _controller.loadingVoices
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(Icons.refresh, size: 18),
+                        label: const Text('Refresh voices'),
+                      ),
                     ),
                   ],
                 ),
-                const SizedBox(height: 8),
-                if (settings.hasRefAudio)
-                  ListTile(
-                    leading: Icon(
-                      settings.voiceMode == VoiceMode.voiceReference
-                          ? Icons.radio_button_checked
-                          : Icons.radio_button_off,
-                    ),
-                    title: const Text('Custom Voice Reference'),
-                    subtitle: Text(
-                      settings.refText.trim().isEmpty
-                          ? settings.voiceSummary
-                          : settings.refText.trim(),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    onTap: () {
-                      Navigator.of(sheetContext).pop();
-                      _controller.updateSettings(
-                        settings.copyWith(voiceMode: VoiceMode.voiceReference),
-                      );
-                    },
-                  ),
-                if (voices.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                    child: Text(
-                      _controller.voicesError ?? 'No server voices loaded. Configure TTS URL in Settings or tap Refresh.',
-                      style: Theme.of(sheetContext).textTheme.bodySmall,
-                    ),
-                  )
-                else
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 280),
-                    child: ListView.builder(
-                      shrinkWrap: true,
-                      itemCount: voices.length,
-                      itemBuilder: (context, index) {
-                        final voice = voices[index];
-                        final selected =
-                            settings.voiceMode == VoiceMode.serverVoice &&
-                            settings.selectedVoice == voice;
-                        return ListTile(
-                          leading: Icon(
-                            selected
-                                ? Icons.radio_button_checked
-                                : Icons.radio_button_off,
-                          ),
-                          title: Text(voice),
-                          onTap: () {
-                            Navigator.of(sheetContext).pop();
-                            _controller.updateSettings(
-                              settings.copyWith(
-                                voiceMode: VoiceMode.serverVoice,
-                                selectedVoice: voice,
-                              ),
-                            );
-                          },
-                        );
-                      },
-                    ),
-                  ),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: TextButton.icon(
-                    onPressed: () async {
-                      Navigator.of(sheetContext).pop();
-                      await _controller.refreshVoices();
-                    },
-                    icon: const Icon(Icons.refresh, size: 18),
-                    label: const Text('Refresh voices'),
-                  ),
-                ),
-              ],
-            ),
-          ),
+              ),
+            );
+          },
         );
       },
     );
@@ -293,6 +316,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 child: _controller.log.isEmpty
                     ? _EmptyChatHint(
                         settings: _controller.settings,
+                        voicesError: _controller.voicesError,
                         onOpenSettings: _openSettings,
                       )
                     : ListView.builder(
@@ -321,9 +345,14 @@ class _ChatScreenState extends State<ChatScreen> {
 }
 
 class _EmptyChatHint extends StatelessWidget {
-  const _EmptyChatHint({required this.settings, required this.onOpenSettings});
+  const _EmptyChatHint({
+    required this.settings,
+    required this.voicesError,
+    required this.onOpenSettings,
+  });
 
   final AppSettings settings;
+  final String? voicesError;
   final VoidCallback onOpenSettings;
 
   @override
@@ -331,6 +360,7 @@ class _EmptyChatHint extends StatelessWidget {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final needsSetup =
+        voicesError != null ||
         settings.sttUrl.contains('localhost') ||
         settings.llmUrl.contains('localhost') ||
         settings.ttsUrl.contains('localhost');
@@ -360,12 +390,22 @@ class _EmptyChatHint extends StatelessWidget {
                 color: colorScheme.onSurfaceVariant,
               ),
             ),
+            if (voicesError != null) ...[
+              const SizedBox(height: 12),
+              Text(
+                voicesError!,
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colorScheme.error,
+                ),
+              ),
+            ],
             if (needsSetup) ...[
               const SizedBox(height: 16),
               OutlinedButton.icon(
                 onPressed: onOpenSettings,
                 icon: const Icon(Icons.settings_outlined, size: 18),
-                label: const Text('Configure STT / LLM / TTS URLs'),
+                label: const Text('Open Settings (URLs & Tokens)'),
               ),
             ],
           ],
