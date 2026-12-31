@@ -114,6 +114,9 @@ class ChatController extends ChangeNotifier {
   DateTime? _utteranceStartedAt;
   int _utteranceId = 0;
   double _meterLevel = 0;
+  double _zeroSilenceSeconds = 0;
+  DateTime? _lastMicRecoveryAt;
+  bool _recoveringMic = false;
 
   String _statusText = '';
   _ActiveTurn? _activeTurn;
@@ -430,6 +433,32 @@ class ChatController extends ChangeNotifier {
 
     if (!_isHandsFree) return;
 
+    // On some Android emulators (ranchu HAL), tearing down AudioTrack after a
+    // reply can wedge an open AudioRecord stream into emitting pure digital zeros.
+    // Real microphones always have a non-zero noise floor, so transparently reopen
+    // the mic stream if sustained exact-zero silence is seen while idle.
+    final rms = VadDetector.computeRmsPcm16(pcmBytes);
+    if (!_isAutoRecording && !_pcmPlayer.isPlaying && !_recoveringMic) {
+      if (rms == 0.0) {
+        _zeroSilenceSeconds +=
+            (pcmBytes.length ~/ 2) / AppConstants.sttSampleRate;
+        final now = DateTime.now();
+        final cooledDown =
+            _lastMicRecoveryAt == null ||
+            now.difference(_lastMicRecoveryAt!) >= const Duration(seconds: 10);
+        if (_zeroSilenceSeconds >= 1.5 && cooledDown) {
+          _zeroSilenceSeconds = 0;
+          _lastMicRecoveryAt = now;
+          unawaited(_recoverHandsFreeMic());
+          return;
+        }
+      } else {
+        _zeroSilenceSeconds = 0;
+      }
+    } else {
+      _zeroSilenceSeconds = 0;
+    }
+
     final result = _vad.processPcm16(
       pcmBytes,
       manualRecording: false,
@@ -473,6 +502,19 @@ class ChatController extends ChangeNotifier {
     if (result.meterLevel != null) {
       _meterLevel = result.meterLevel!;
       notifyListeners();
+    }
+  }
+
+  Future<void> _recoverHandsFreeMic() async {
+    if (_recoveringMic || !_isHandsFree) return;
+    _recoveringMic = true;
+    try {
+      await _stopMicStream();
+      if (_isHandsFree) {
+        await _ensureMicStream();
+      }
+    } finally {
+      _recoveringMic = false;
     }
   }
 
