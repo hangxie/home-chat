@@ -293,7 +293,9 @@ class _ChatScreenState extends State<ChatScreen> {
                     isHandsFree ? Icons.hearing : Icons.hearing_disabled,
                     size: 18,
                   ),
-                  label: Text(isHandsFree ? 'Hands-free' : 'Hands-free'),
+                  label: Text(
+                    isHandsFree ? 'Hands-free: on' : 'Hands-free: off',
+                  ),
                 ),
               ),
               IconButton(
@@ -536,8 +538,12 @@ class _BottomControlDock extends StatelessWidget {
                         duration: const Duration(milliseconds: 100),
                         padding: const EdgeInsets.symmetric(vertical: 16),
                         decoration: BoxDecoration(
-                          color: isRecording
+                          color: controller.isAutoRecording
+                              ? const Color(0xFF16A34A)
+                              : isRecording
                               ? const Color(0xFFDC2626)
+                              : controller.isHandsFree
+                              ? const Color(0xFF15803D)
                               : const Color(0xFF2563EB),
                           borderRadius: BorderRadius.circular(14),
                         ),
@@ -545,15 +551,21 @@ class _BottomControlDock extends StatelessWidget {
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
                             Icon(
-                              isRecording ? Icons.mic : Icons.mic_none,
+                              isRecording
+                                  ? Icons.mic
+                                  : controller.isHandsFree
+                                  ? Icons.hearing
+                                  : Icons.mic_none,
                               color: Colors.white,
                             ),
                             const SizedBox(width: 8),
                             Text(
-                              isRecording
-                                  ? (controller.isAutoRecording
-                                        ? 'Listening (hands-free)…'
-                                        : 'Release to send')
+                              controller.isAutoRecording
+                                  ? 'Listening (hands-free)…'
+                                  : isRecording
+                                  ? 'Release to send'
+                                  : controller.isHandsFree
+                                  ? 'Hands-free active — just speak'
                                   : 'Hold to talk',
                               style: const TextStyle(
                                 color: Colors.white,
