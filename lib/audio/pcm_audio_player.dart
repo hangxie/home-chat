@@ -80,17 +80,16 @@ class FlutterPcmAudioPlayer implements PcmPlayback {
     if (aligned.isEmpty) return;
 
     _queue.addLast(aligned);
-    if (!_isPlaying) {
-      _isPlaying = true;
-      await _pump();
-    } else if (!_feeding) {
-      await _pump();
-    }
+    _isPlaying = true;
+    await _pump();
   }
 
   @override
   Future<void> finishStream() async {
     _streamFinished = true;
+    if (_queue.isNotEmpty) {
+      await _pump();
+    }
     if (!_isPlaying && _queue.isEmpty) return;
     _drainCompleter ??= Completer<void>();
     await _drainCompleter!.future;
@@ -102,29 +101,31 @@ class FlutterPcmAudioPlayer implements PcmPlayback {
       unawaited(_pump());
       return;
     }
-    if (remainingFrames == 0 && _streamFinished) {
+    if (remainingFrames == 0 && _streamFinished && !_feeding) {
       _isPlaying = false;
       _completeDrain();
     }
   }
 
   Future<void> _pump() async {
-    if (_feeding || !_initialized || _queue.isEmpty) return;
+    if (_feeding || !_initialized) return;
     _feeding = true;
     try {
-      final targetBytes = ((_sampleRate * 2 * _chunkTargetMs) ~/ 1000) & ~1;
-      final builder = BytesBuilder(copy: false);
-      while (_queue.isNotEmpty && builder.length < targetBytes) {
-        builder.add(_queue.removeFirst());
-      }
-      final bytes = builder.takeBytes();
-      if (bytes.isEmpty) return;
+      while (_initialized && _queue.isNotEmpty) {
+        final targetBytes = ((_sampleRate * 2 * _chunkTargetMs) ~/ 1000) & ~1;
+        final builder = BytesBuilder(copy: false);
+        while (_queue.isNotEmpty && builder.length < targetBytes) {
+          builder.add(_queue.removeFirst());
+        }
+        final bytes = builder.takeBytes();
+        if (bytes.isEmpty) continue;
 
-      // Guarantee a fresh ByteBuffer starting at offset 0 for FlutterPcmSound.feed().
-      final exact = Uint8List.fromList(bytes);
-      await FlutterPcmSound.feed(
-        PcmArrayInt16(bytes: exact.buffer.asByteData()),
-      );
+        // Guarantee a fresh ByteBuffer starting at offset 0 for FlutterPcmSound.feed().
+        final exact = Uint8List.fromList(bytes);
+        await FlutterPcmSound.feed(
+          PcmArrayInt16(bytes: exact.buffer.asByteData()),
+        );
+      }
     } finally {
       _feeding = false;
     }
