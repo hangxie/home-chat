@@ -12,7 +12,7 @@ class VadConfig {
     this.ratioPlaying = 6.0,
     this.keepRatio = 1.5,
     this.minLevel = 0.01,
-    this.hangoverSeconds = 1.5,
+    this.hangoverSeconds = 0.8,
     this.minSpeechSeconds = 0.3,
     this.maxUtteranceSeconds = 30.0,
     this.floorUpSeconds = 3.0,

@@ -41,7 +41,7 @@ class AppSettings {
     this.ttsSeed,
     this.systemPrompt = '',
     this.handsFreeBargeIn = false,
-    this.handsFreeHangoverSeconds = 1.5,
+    this.handsFreeHangoverSeconds = 0.8,
   });
 
   final String sttUrl;
@@ -299,7 +299,7 @@ class SettingsStore {
       systemPrompt: _prefs.getString(_kSystemPrompt) ?? '',
       handsFreeBargeIn: _prefs.getBool(_kHandsFreeBargeIn) ?? false,
       handsFreeHangoverSeconds:
-          (_prefs.getDouble(_kHandsFreeHangoverSeconds) ?? 1.5).clamp(0.5, 4.0),
+          (_prefs.getDouble(_kHandsFreeHangoverSeconds) ?? 0.8).clamp(0.5, 4.0),
     );
   }
 
