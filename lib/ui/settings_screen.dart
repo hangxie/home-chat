@@ -9,11 +9,12 @@ import 'package:path_provider/path_provider.dart';
 import '../audio/audio_recorder_service.dart';
 import '../core/constants.dart';
 import '../core/wav_encoder.dart';
+import '../l10n/app_localizations.dart';
 import '../services/settings_store.dart';
 import '../state/chat_controller.dart';
 
-/// Settings screen covering Voice / Voice Reference, System Prompt, Memory, and
-/// direct STT / LLM / TTS backend endpoints & secure tokens.
+/// Settings screen covering UI Language, Voice / Voice Reference, System Prompt,
+/// Memory, and direct STT / LLM / TTS backend endpoints & secure tokens.
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key, required this.controller});
 
@@ -44,6 +45,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late final TextEditingController _ttsInstructionsCtrl;
   late final TextEditingController _ttsSeedCtrl;
 
+  late UiLanguage _uiLanguage;
   late VoiceMode _voiceMode;
   late String _selectedVoice;
   late String _refAudioPath;
@@ -102,6 +104,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _ttsInstructionsCtrl = TextEditingController(text: s.ttsInstructions);
     _ttsSeedCtrl = TextEditingController(text: s.ttsSeed?.toString() ?? '');
 
+    _uiLanguage = s.uiLanguage;
     _voiceMode = s.voiceMode;
     _selectedVoice = s.selectedVoice;
     _refAudioPath = s.refAudioPath;
@@ -172,10 +175,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
       systemPrompt: _systemPromptCtrl.text,
       handsFreeBargeIn: _handsFreeBargeIn,
       handsFreeHangoverSeconds: _handsFreeHangoverSeconds,
+      uiLanguage: _uiLanguage,
     );
   }
 
   Future<void> _save({bool pop = true}) async {
+    final l10n = AppLocalizations.of(context);
     final draft = _buildDraftSettings();
     await _controller.updateSettings(draft);
     if (!mounted) return;
@@ -183,11 +188,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
       Navigator.of(context).pop();
     } else {
       ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('Settings saved')));
+          .showSnackBar(SnackBar(content: Text(l10n.settingsSaved)));
     }
   }
 
   Future<void> _testService(String name) async {
+    final l10n = AppLocalizations.of(context);
     final draft = _buildDraftSettings();
     setState(() {
       if (name == 'STT') {
@@ -222,7 +228,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         }
       }
     } catch (e) {
-      result = 'Failed: $e';
+      result = l10n.testFailed(e);
     }
 
     if (!mounted) return;
@@ -241,6 +247,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _toggleRecordReference() async {
+    final l10n = AppLocalizations.of(context);
     if (_recordingRef) {
       await _stopRefRecorder(saveClip: true);
       return;
@@ -251,7 +258,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final permitted = await _refRecorder!.hasPermission();
     if (!permitted) {
       if (!mounted) return;
-      setState(() => _refStatusMessage = 'Microphone permission denied.');
+      setState(() => _refStatusMessage = l10n.micPermissionDenied);
       return;
     }
 
@@ -264,7 +271,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       setState(() {
         _recordingRef = true;
         _recordingRefSec = 0;
-        _refStatusMessage = 'Recording reference audio (3–10 s recommended)…';
+        _refStatusMessage = l10n.recordingRefHint;
       });
       _refTimer?.cancel();
       _refTimer = Timer.periodic(const Duration(milliseconds: 100), (_) {
@@ -273,7 +280,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       });
     } catch (e) {
       if (!mounted) return;
-      setState(() => _refStatusMessage = 'Recording failed: $e');
+      setState(() => _refStatusMessage = l10n.recordingFailed(e));
     }
   }
 
@@ -298,9 +305,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     if (chunks.isEmpty) {
       if (mounted) {
+        final l10n = AppLocalizations.of(context);
         setState(() {
           _recordingRef = false;
-          _refStatusMessage = 'No audio captured.';
+          _refStatusMessage = l10n.noAudioCaptured;
         });
       }
       return;
@@ -315,11 +323,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
     await file.writeAsBytes(wavBytes, flush: true);
 
     if (!mounted) return;
+    final l10n = AppLocalizations.of(context);
     setState(() {
       _recordingRef = false;
       _refAudioPath = file.path;
-      _refStatusMessage =
-          'Saved reference clip (${(wavBytes.length / 1024).round()} kB WAV).';
+      _refStatusMessage = l10n.savedRefClip((wavBytes.length / 1024).round());
     });
   }
 
@@ -337,27 +345,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
     await dest.writeAsBytes(bytes, flush: true);
 
     if (!mounted) return;
+    final l10n = AppLocalizations.of(context);
     setState(() {
       _refAudioPath = dest.path;
-      _refStatusMessage = 'Selected ${picked.name}.';
+      _refStatusMessage = l10n.selectedFile(picked.name);
     });
   }
 
   Future<void> _transcribeReferenceClip() async {
+    final l10n = AppLocalizations.of(context);
     if (_refAudioPath.trim().isEmpty) return;
     final file = File(_refAudioPath);
     if (!await file.exists()) {
-      setState(() => _refStatusMessage = 'Reference file not found.');
+      setState(() => _refStatusMessage = l10n.refFileNotFound);
       return;
     }
 
     setState(() {
       _transcribingRef = true;
-      _refStatusMessage = 'Transcribing reference clip with STT…';
+      _refStatusMessage = l10n.transcribingRef;
     });
 
     try {
-      // Save current STT settings first so transcribeClip uses edited URL/token.
       await _controller.updateSettings(_buildDraftSettings());
       final bytes = await file.readAsBytes();
       final name = file.path.split(Platform.pathSeparator).last;
@@ -369,15 +378,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
             : 'audio/mpeg',
       );
       if (!mounted) return;
+      final updatedL10n = AppLocalizations.of(context);
       setState(() {
         _refTextCtrl.text = text;
         _refStatusMessage = text.isEmpty
-            ? 'STT returned empty transcript.'
-            : 'Reference transcript populated.';
+            ? updatedL10n.sttReturnedEmpty
+            : updatedL10n.refTranscriptPopulated;
       });
     } catch (e) {
       if (!mounted) return;
-      setState(() => _refStatusMessage = 'STT transcription failed: $e');
+      final updatedL10n = AppLocalizations.of(context);
+      setState(() => _refStatusMessage = updatedL10n.sttFailed(e));
     } finally {
       if (mounted) setState(() => _transcribingRef = false);
     }
@@ -385,17 +396,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Settings'),
+        title: Text(l10n.settings),
         actions: [
           FilledButton(
             key: const Key('save_settings_button'),
             onPressed: _save,
-            child: const Text('Save'),
+            child: Text(l10n.save),
           ),
           const SizedBox(width: 12),
         ],
@@ -411,21 +423,56 @@ class _SettingsScreenState extends State<SettingsScreen> {
           return ListView(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
             children: [
+              // 0. UI Language
+              Text(l10n.languageSection, style: theme.textTheme.titleMedium),
+              const SizedBox(height: 8),
+              SegmentedButton<UiLanguage>(
+                key: const Key('ui_language_selector'),
+                segments: [
+                  ButtonSegment(
+                    value: UiLanguage.system,
+                    label: Text(l10n.languageSystem),
+                  ),
+                  ButtonSegment(
+                    value: UiLanguage.en,
+                    label: Text(l10n.languageEnglish),
+                  ),
+                  ButtonSegment(
+                    value: UiLanguage.zh,
+                    label: Text(l10n.languageChinese),
+                  ),
+                ],
+                selected: {_uiLanguage},
+                onSelectionChanged: (selection) async {
+                  final next = selection.first;
+                  setState(() => _uiLanguage = next);
+                  // Apply immediately so the UI updates live.
+                  await _controller.updateSettings(
+                    _controller.settings.copyWith(uiLanguage: next),
+                  );
+                },
+              ),
+
+              const Divider(height: 28),
+
               // 1. Voice & Speech
-              Text('Voice & Speech', style: theme.textTheme.titleMedium),
+              Text(
+                l10n.voiceAndSpeechSection,
+                style: theme.textTheme.titleMedium,
+              ),
               const SizedBox(height: 8),
               SegmentedButton<VoiceMode>(
                 key: const Key('voice_mode_selector'),
-                segments: const [
+                segments: [
                   ButtonSegment(
                     value: VoiceMode.serverVoice,
-                    label: Text('Server Voice'),
-                    icon: Icon(Icons.graphic_eq),
+                    label: Text(l10n.serverVoice),
+                    icon: const Icon(Icons.graphic_eq),
                   ),
                   ButtonSegment(
                     value: VoiceMode.voiceReference,
-                    label: Text('Voice Reference'),
-                    icon: Icon(Icons.record_voice_over),
+                    label: Text(l10n.voiceReference),
+                    icon: const Icon(Icons.record_voice_over),
                   ),
                 ],
                 selected: {_voiceMode},
@@ -441,9 +488,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       child: DropdownButtonFormField<String>(
                         key: const Key('voice_dropdown'),
                         initialValue: effectiveDropdownValue,
-                        decoration: const InputDecoration(
-                          labelText: 'Server voice',
-                          border: OutlineInputBorder(),
+                        decoration: InputDecoration(
+                          labelText: l10n.serverVoiceLabel,
+                          border: const OutlineInputBorder(),
                         ),
                         items: [
                           for (final voice in voices)
@@ -458,7 +505,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                     const SizedBox(width: 8),
                     IconButton.filledTonal(
-                      tooltip: 'Refresh voices',
+                      tooltip: l10n.refreshVoices,
                       onPressed: _controller.loadingVoices
                           ? null
                           : () async {
@@ -506,8 +553,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       children: [
                         Text(
                           _refAudioPath.isNotEmpty
-                              ? 'Local clip: ${_refAudioPath.split(Platform.pathSeparator).last}'
-                              : 'No local reference clip selected',
+                              ? l10n.localClipLabel(
+                                  _refAudioPath
+                                      .split(Platform.pathSeparator)
+                                      .last,
+                                )
+                              : l10n.noLocalClipSelected,
                           style: theme.textTheme.bodyMedium?.copyWith(
                             fontWeight: FontWeight.w500,
                           ),
@@ -525,8 +576,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               ),
                               label: Text(
                                 _recordingRef
-                                    ? 'Stop (${_recordingRefSec.toStringAsFixed(1)}s)'
-                                    : 'Record clip',
+                                    ? l10n.stopRecordingWithSeconds(
+                                        _recordingRefSec,
+                                      )
+                                    : l10n.recordClip,
                               ),
                             ),
                             OutlinedButton.icon(
@@ -535,16 +588,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   ? null
                                   : _pickReferenceFile,
                               icon: const Icon(Icons.audio_file_outlined),
-                              label: const Text('Pick audio file'),
+                              label: Text(l10n.pickAudioFile),
                             ),
                             if (_refAudioPath.isNotEmpty)
                               TextButton.icon(
                                 onPressed: () => setState(() {
                                   _refAudioPath = '';
-                                  _refStatusMessage = 'Cleared local clip.';
+                                  _refStatusMessage = l10n.clearedLocalClip;
                                 }),
                                 icon: const Icon(Icons.clear, size: 18),
-                                label: const Text('Clear'),
+                                label: Text(l10n.clear),
                               ),
                           ],
                         ),
@@ -560,11 +613,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         const SizedBox(height: 10),
                         TextField(
                           controller: _refAudioUrlCtrl,
-                          decoration: const InputDecoration(
-                            labelText: 'Or reference audio URL / path',
-                            hintText:
-                                'https://… (used when no local clip is set)',
-                            border: OutlineInputBorder(),
+                          decoration: InputDecoration(
+                            labelText: l10n.refAudioUrlLabel,
+                            hintText: l10n.refAudioUrlHint,
+                            border: const OutlineInputBorder(),
                             isDense: true,
                           ),
                         ),
@@ -573,10 +625,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           key: const Key('ref_text_input'),
                           controller: _refTextCtrl,
                           maxLines: 3,
-                          decoration: const InputDecoration(
-                            labelText: 'Reference transcript (ref_text)',
-                            hintText: 'Exact words spoken in the reference audio clip',
-                            border: OutlineInputBorder(),
+                          decoration: InputDecoration(
+                            labelText: l10n.refTextLabel,
+                            hintText: l10n.refTextHint,
+                            border: const OutlineInputBorder(),
                           ),
                         ),
                         const SizedBox(height: 8),
@@ -596,15 +648,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     ),
                                   )
                                 : const Icon(Icons.transcribe, size: 18),
-                            label: const Text('Transcribe clip with STT'),
+                            label: Text(l10n.transcribeWithStt),
                           ),
                         ),
                         SwitchListTile(
                           contentPadding: EdgeInsets.zero,
-                          title: const Text('x_vector_only_mode'),
-                          subtitle: const Text(
-                            'Speaker embedding only (skip reference transcript)',
-                          ),
+                          title: Text(l10n.xVectorOnlyTitle),
+                          subtitle: Text(l10n.xVectorOnlySubtitle),
                           value: _xVectorOnlyMode,
                           onChanged: (v) =>
                               setState(() => _xVectorOnlyMode = v),
@@ -616,18 +666,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ],
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
-                title: const Text('Hands-free voice barge-in'),
-                subtitle: const Text(
-                  'Keep mic live while speaking to interrupt by voice (best with headphones; off prevents speaker echo loops)',
-                ),
+                title: Text(l10n.handsFreeBargeInTitle),
+                subtitle: Text(l10n.handsFreeBargeInSubtitle),
                 value: _handsFreeBargeIn,
                 onChanged: (v) => setState(() => _handsFreeBargeIn = v),
               ),
               Row(
                 children: [
-                  Text(
-                    'Silence pause: ${_handsFreeHangoverSeconds.toStringAsFixed(1)} s',
-                  ),
+                  Text(l10n.silencePauseLabel(_handsFreeHangoverSeconds)),
                   Expanded(
                     child: Slider(
                       min: 0.5,
@@ -641,7 +687,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ],
               ),
               Text(
-                'How long hands-free waits after you pause before sending your speech.',
+                l10n.silencePauseHelper,
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: colorScheme.onSurfaceVariant,
                 ),
@@ -649,7 +695,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               const SizedBox(height: 8),
               ExpansionTile(
                 tilePadding: EdgeInsets.zero,
-                title: const Text('Advanced TTS options'),
+                title: Text(l10n.advancedTtsOptions),
                 children: [
                   const SizedBox(height: 8),
                   DropdownButtonFormField<String>(
@@ -677,7 +723,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   const SizedBox(height: 12),
                   Row(
                     children: [
-                      Text('Speed: ${_ttsSpeed.toStringAsFixed(2)}×'),
+                      Text(l10n.speedLabel(_ttsSpeed)),
                       Expanded(
                         child: Slider(
                           min: 0.25,
@@ -697,11 +743,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   TextField(
                     controller: _ttsInstructionsCtrl,
                     maxLines: 2,
-                    decoration: const InputDecoration(
-                      labelText: 'Voice instructions (optional)',
-                      hintText:
-                          'Style or emotion hints (CustomVoice/VoiceDesign)',
-                      border: OutlineInputBorder(),
+                    decoration: InputDecoration(
+                      labelText: l10n.voiceInstructionsLabel,
+                      hintText: l10n.voiceInstructionsHint,
+                      border: const OutlineInputBorder(),
                       isDense: true,
                     ),
                   ),
@@ -709,10 +754,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   TextField(
                     controller: _ttsSeedCtrl,
                     keyboardType: TextInputType.number,
-                    decoration: const InputDecoration(
-                      labelText: 'Seed (optional integer)',
-                      hintText: 'Leave blank for default sampling',
-                      border: OutlineInputBorder(),
+                    decoration: InputDecoration(
+                      labelText: l10n.seedLabel,
+                      hintText: l10n.seedHint,
+                      border: const OutlineInputBorder(),
                       isDense: true,
                     ),
                   ),
@@ -724,7 +769,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
               // 2. System Prompt & Memory
               Text(
-                'System Prompt & Memory',
+                l10n.systemPromptAndMemorySection,
                 style: theme.textTheme.titleMedium,
               ),
               const SizedBox(height: 8),
@@ -732,12 +777,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 key: const Key('system_prompt_input'),
                 controller: _systemPromptCtrl,
                 maxLines: 4,
-                decoration: const InputDecoration(
-                  labelText: 'System prompt',
-                  hintText: 'Leave blank to use the default voice prompt',
-                  helperText: 'Changes apply to your next message. Choose New conversation to start fresh without earlier messages.',
+                decoration: InputDecoration(
+                  labelText: l10n.systemPromptLabel,
+                  hintText: l10n.systemPromptHint,
+                  helperText: l10n.systemPromptHelper,
                   helperMaxLines: 3,
-                  border: OutlineInputBorder(),
+                  border: const OutlineInputBorder(),
                 ),
               ),
               if (_systemPromptCtrl.text.isNotEmpty)
@@ -745,7 +790,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   alignment: Alignment.centerRight,
                   child: TextButton(
                     onPressed: () => setState(() => _systemPromptCtrl.clear()),
-                    child: const Text('Reset to default'),
+                    child: Text(l10n.resetToDefault),
                   ),
                 ),
               const SizedBox(height: 12),
@@ -755,9 +800,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     child: TextField(
                       controller: _llmMaxTokensCtrl,
                       keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(
-                        labelText: 'LLM max tokens',
-                        border: OutlineInputBorder(),
+                      decoration: InputDecoration(
+                        labelText: l10n.llmMaxTokensLabel,
+                        border: const OutlineInputBorder(),
                         isDense: true,
                       ),
                     ),
@@ -767,9 +812,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     child: TextField(
                       controller: _contextTokensCtrl,
                       keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(
-                        labelText: 'Compaction tokens',
-                        border: OutlineInputBorder(),
+                      decoration: InputDecoration(
+                        labelText: l10n.compactionTokensLabel,
+                        border: const OutlineInputBorder(),
                         isDense: true,
                       ),
                     ),
@@ -780,7 +825,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 const SizedBox(height: 8),
                 ExpansionTile(
                   tilePadding: EdgeInsets.zero,
-                  title: const Text('Current conversation summary'),
+                  title: Text(l10n.currentSummaryTitle),
                   children: [
                     Padding(
                       padding: const EdgeInsets.only(bottom: 8),
@@ -796,17 +841,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
               const Divider(height: 28),
 
               // 3. Backend Services
-              Text('Backend Services', style: theme.textTheme.titleMedium),
+              Text(
+                l10n.backendServicesSection,
+                style: theme.textTheme.titleMedium,
+              ),
               const SizedBox(height: 4),
               Text(
-                'Direct OpenAI-compatible endpoints (include /v1). Bearer tokens are stored in device secure storage.',
+                l10n.backendServicesHint,
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: colorScheme.onSurfaceVariant,
                 ),
               ),
               const SizedBox(height: 12),
               _BackendCard(
-                title: 'STT (Speech-to-Text)',
+                title: l10n.sttCardTitle,
                 urlKey: const Key('stt_url_input'),
                 urlController: _sttUrlCtrl,
                 modelController: _sttModelCtrl,
@@ -820,7 +868,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               const SizedBox(height: 12),
               _BackendCard(
-                title: 'LLM (Chat Completions)',
+                title: l10n.llmCardTitle,
                 urlKey: const Key('llm_url_input'),
                 urlController: _llmUrlCtrl,
                 modelController: _llmModelCtrl,
@@ -848,7 +896,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               const SizedBox(height: 12),
               _BackendCard(
-                title: 'TTS (Text-to-Speech)',
+                title: l10n.ttsCardTitle,
                 urlKey: const Key('tts_url_input'),
                 urlController: _ttsUrlCtrl,
                 modelController: _ttsModelCtrl,
@@ -905,8 +953,11 @@ class _BackendCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final theme = Theme.of(context);
-    final isError = testStatus?.startsWith('Failed') ?? false;
+    final isError =
+        (testStatus?.startsWith('Failed') ?? false) ||
+        (testStatus?.startsWith('连接失败') ?? false);
     final currentModel = modelController.text.trim();
     final dropdownItems = <String>[
       ...availableModels,
@@ -938,7 +989,7 @@ class _BackendCard extends StatelessWidget {
                           height: 14,
                           child: CircularProgressIndicator(strokeWidth: 2),
                         )
-                      : const Text('Test'),
+                      : Text(l10n.test),
                 ),
               ],
             ),
@@ -947,10 +998,10 @@ class _BackendCard extends StatelessWidget {
               controller: urlController,
               keyboardType: TextInputType.url,
               autocorrect: false,
-              decoration: const InputDecoration(
-                labelText: 'Base URL',
+              decoration: InputDecoration(
+                labelText: l10n.baseUrlLabel,
                 hintText: 'https://host/v1',
-                border: OutlineInputBorder(),
+                border: const OutlineInputBorder(),
                 isDense: true,
               ),
             ),
@@ -965,9 +1016,9 @@ class _BackendCard extends StatelessWidget {
                               ? currentModel
                               : dropdownItems.first,
                           isExpanded: true,
-                          decoration: const InputDecoration(
-                            labelText: 'Model',
-                            border: OutlineInputBorder(),
+                          decoration: InputDecoration(
+                            labelText: l10n.modelLabel,
+                            border: const OutlineInputBorder(),
                             isDense: true,
                           ),
                           items: [
@@ -988,9 +1039,9 @@ class _BackendCard extends StatelessWidget {
                           controller: modelController,
                           autocorrect: false,
                           decoration: InputDecoration(
-                            labelText: 'Model',
+                            labelText: l10n.modelLabel,
                             hintText: onRefreshModels != null
-                                ? 'Auto-detected from /models'
+                                ? l10n.modelAutoHint
                                 : null,
                             border: const OutlineInputBorder(),
                             isDense: true,
@@ -1000,7 +1051,7 @@ class _BackendCard extends StatelessWidget {
                 if (onRefreshModels != null) ...[
                   const SizedBox(width: 8),
                   IconButton.filledTonal(
-                    tooltip: 'Fetch models from /models',
+                    tooltip: l10n.fetchModelsTooltip,
                     onPressed: loadingModels ? null : onRefreshModels,
                     icon: loadingModels
                         ? const SizedBox(
@@ -1029,7 +1080,7 @@ class _BackendCard extends StatelessWidget {
               autocorrect: false,
               enableSuggestions: false,
               decoration: InputDecoration(
-                labelText: 'Bearer token (optional)',
+                labelText: l10n.bearerTokenLabel,
                 border: const OutlineInputBorder(),
                 isDense: true,
                 suffixIcon: IconButton(

@@ -107,6 +107,7 @@ void main() {
       );
 
       await tester.pumpWidget(HomeChatApp(controller: controller));
+      await tester.pumpAndSettle();
 
       expect(find.text('HomeChat'), findsOneWidget);
       expect(find.byKey(const Key('hold_to_talk_button')), findsOneWidget);
@@ -123,7 +124,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Settings'), findsOneWidget);
-      expect(find.byKey(const Key('system_prompt_input')), findsOneWidget);
+      expect(find.byKey(const Key('ui_language_selector')), findsOneWidget);
 
       // Switch to Voice Reference mode and verify cloning fields appear.
       await tester.tap(find.text('Voice Reference'));
@@ -152,6 +153,24 @@ void main() {
 
       expect(controller.settings.systemPrompt, 'Speak like a pirate.');
       expect(controller.settings.voiceMode, VoiceMode.voiceReference);
+
+      // Switch UI language to Chinese in Settings and verify immediate UI update.
+      await tester.tap(find.byKey(const Key('settings_button')));
+      await tester.pumpAndSettle();
+
+      expect(controller.settings.uiLanguage, UiLanguage.system);
+      await tester.tap(find.text('中文'));
+      await tester.pumpAndSettle();
+
+      expect(controller.settings.uiLanguage, UiLanguage.zh);
+      expect(find.text('设置'), findsOneWidget);
+      expect(find.text('保存'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('save_settings_button')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('发送'), findsOneWidget);
+      expect(find.text('免提：正在等待说话'), findsOneWidget);
 
       controller.dispose();
       transport.close(force: true);

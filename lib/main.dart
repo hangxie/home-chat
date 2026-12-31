@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'audio/audio_recorder_service.dart';
 import 'audio/audio_session_manager.dart';
 import 'audio/pcm_audio_player.dart';
+import 'l10n/app_localizations.dart';
 import 'services/http_transport.dart';
 import 'services/llm_service.dart';
 import 'services/settings_store.dart';
@@ -35,24 +36,35 @@ class HomeChatApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'HomeChat',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF2563EB),
-          brightness: Brightness.light,
-        ),
-      ),
-      darkTheme: ThemeData(
-        useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF2563EB),
-          brightness: Brightness.dark,
-        ),
-      ),
-      home: ChatScreen(controller: controller),
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        return MaterialApp(
+          title: 'HomeChat',
+          debugShowCheckedModeBanner: false,
+          locale: controller.settings.resolvedLocale,
+          supportedLocales: AppLocalizations.supportedLocales,
+          localizationsDelegates: const [
+            AppLocalizations.delegate,
+            ...GlobalMaterialLocalizations.delegates,
+          ],
+          theme: ThemeData(
+            useMaterial3: true,
+            colorScheme: ColorScheme.fromSeed(
+              seedColor: const Color(0xFF2563EB),
+              brightness: Brightness.light,
+            ),
+          ),
+          darkTheme: ThemeData(
+            useMaterial3: true,
+            colorScheme: ColorScheme.fromSeed(
+              seedColor: const Color(0xFF2563EB),
+              brightness: Brightness.dark,
+            ),
+          ),
+          home: ChatScreen(controller: controller),
+        );
+      },
     );
   }
 }

@@ -1,10 +1,23 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' show Locale;
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/constants.dart';
+
+/// UI display language preference.
+enum UiLanguage {
+  /// Follow the operating system's language setting.
+  system,
+
+  /// English UI.
+  en,
+
+  /// Simplified Chinese UI.
+  zh,
+}
 
 /// How TTS selects a speaker voice.
 enum VoiceMode {
@@ -42,6 +55,7 @@ class AppSettings {
     this.systemPrompt = '',
     this.handsFreeBargeIn = false,
     this.handsFreeHangoverSeconds = 0.8,
+    this.uiLanguage = UiLanguage.system,
   });
 
   final String sttUrl;
@@ -73,6 +87,13 @@ class AppSettings {
   final String systemPrompt;
   final bool handsFreeBargeIn;
   final double handsFreeHangoverSeconds;
+  final UiLanguage uiLanguage;
+
+  Locale? get resolvedLocale => switch (uiLanguage) {
+    UiLanguage.system => null,
+    UiLanguage.en => const Locale('en'),
+    UiLanguage.zh => const Locale('zh'),
+  };
 
   String get normalizedSttUrl => normalizeBaseUrl(sttUrl);
   String get normalizedLlmUrl => normalizeBaseUrl(llmUrl);
@@ -139,6 +160,7 @@ class AppSettings {
     String? systemPrompt,
     bool? handsFreeBargeIn,
     double? handsFreeHangoverSeconds,
+    UiLanguage? uiLanguage,
   }) {
     return AppSettings(
       sttUrl: sttUrl ?? this.sttUrl,
@@ -166,6 +188,7 @@ class AppSettings {
       handsFreeBargeIn: handsFreeBargeIn ?? this.handsFreeBargeIn,
       handsFreeHangoverSeconds:
           handsFreeHangoverSeconds ?? this.handsFreeHangoverSeconds,
+      uiLanguage: uiLanguage ?? this.uiLanguage,
     );
   }
 
@@ -252,6 +275,7 @@ class SettingsStore {
   static const _kSystemPrompt = 'system_prompt';
   static const _kHandsFreeBargeIn = 'hands_free_barge_in';
   static const _kHandsFreeHangoverSeconds = 'hands_free_hangover_seconds';
+  static const _kUiLanguage = 'ui_language';
 
   static const _kSttToken = 'home_chat_stt_token';
   static const _kLlmToken = 'home_chat_llm_token';
@@ -269,6 +293,11 @@ class SettingsStore {
     final voiceMode = VoiceMode.values.firstWhere(
       (m) => m.name == voiceModeName,
       orElse: () => VoiceMode.serverVoice,
+    );
+    final uiLanguageName = _prefs.getString(_kUiLanguage);
+    final uiLanguage = UiLanguage.values.firstWhere(
+      (l) => l.name == uiLanguageName,
+      orElse: () => UiLanguage.system,
     );
 
     return AppSettings(
@@ -300,6 +329,7 @@ class SettingsStore {
       handsFreeBargeIn: _prefs.getBool(_kHandsFreeBargeIn) ?? false,
       handsFreeHangoverSeconds:
           (_prefs.getDouble(_kHandsFreeHangoverSeconds) ?? 0.8).clamp(0.5, 4.0),
+      uiLanguage: uiLanguage,
     );
   }
 
@@ -332,6 +362,7 @@ class SettingsStore {
         _kHandsFreeHangoverSeconds,
         settings.handsFreeHangoverSeconds,
       ),
+      _prefs.setString(_kUiLanguage, settings.uiLanguage.name),
       _writeToken(_kSttToken, settings.sttToken),
       _writeToken(_kLlmToken, settings.llmToken),
       _writeToken(_kTtsToken, settings.ttsToken),

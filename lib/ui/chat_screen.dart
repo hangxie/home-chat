@@ -1,6 +1,9 @@
+import 'dart:io';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../core/conversation_models.dart';
+import '../l10n/app_localizations.dart';
 import '../services/settings_store.dart';
 import '../state/chat_controller.dart';
 import 'settings_screen.dart';
@@ -84,6 +87,22 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
+  String _localizedVoiceSummary(AppSettings settings, AppLocalizations l10n) {
+    if (settings.voiceMode == VoiceMode.voiceReference) {
+      if (settings.refAudioPath.trim().isNotEmpty) {
+        final name = settings.refAudioPath.split(Platform.pathSeparator).last;
+        return l10n.refFile(name);
+      }
+      if (settings.refAudioUrl.trim().isNotEmpty) {
+        return l10n.refUrl;
+      }
+      return l10n.refUnset;
+    }
+    return settings.selectedVoice.trim().isEmpty
+        ? l10n.noVoice
+        : settings.selectedVoice.trim();
+  }
+
   Future<void> _showQuickVoicePicker() async {
     await showModalBottomSheet<void>(
       context: context,
@@ -92,6 +111,7 @@ class _ChatScreenState extends State<ChatScreen> {
         return ListenableBuilder(
           listenable: _controller,
           builder: (context, _) {
+            final l10n = AppLocalizations.of(sheetContext);
             final voices = _controller.voices;
             final settings = _controller.settings;
             final theme = Theme.of(sheetContext);
@@ -105,7 +125,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   children: [
                     Row(
                       children: [
-                        Text('Voice', style: theme.textTheme.titleMedium),
+                        Text(l10n.voice, style: theme.textTheme.titleMedium),
                         const Spacer(),
                         TextButton.icon(
                           onPressed: () {
@@ -113,7 +133,7 @@ class _ChatScreenState extends State<ChatScreen> {
                             _openSettings();
                           },
                           icon: const Icon(Icons.tune, size: 18),
-                          label: const Text('Voice Reference / Settings'),
+                          label: Text(l10n.voiceReferenceAndSettings),
                         ),
                       ],
                     ),
@@ -125,10 +145,10 @@ class _ChatScreenState extends State<ChatScreen> {
                               ? Icons.radio_button_checked
                               : Icons.radio_button_off,
                         ),
-                        title: const Text('Custom Voice Reference'),
+                        title: Text(l10n.customVoiceReference),
                         subtitle: Text(
                           settings.refText.trim().isEmpty
-                              ? settings.voiceSummary
+                              ? _localizedVoiceSummary(settings, l10n)
                               : settings.refText.trim(),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
@@ -156,7 +176,7 @@ class _ChatScreenState extends State<ChatScreen> {
                       Padding(
                         padding: const EdgeInsets.symmetric(vertical: 8),
                         child: Text(
-                          'No server voices loaded. Check TTS URL and Bearer token in Settings, or tap Refresh.',
+                          l10n.noServerVoicesLoaded,
                           style: theme.textTheme.bodySmall,
                         ),
                       )
@@ -206,7 +226,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                 ),
                               )
                             : const Icon(Icons.refresh, size: 18),
-                        label: const Text('Refresh voices'),
+                        label: Text(l10n.refreshVoices),
                       ),
                     ),
                   ],
@@ -224,9 +244,11 @@ class _ChatScreenState extends State<ChatScreen> {
     return ListenableBuilder(
       listenable: _controller,
       builder: (context, _) {
+        final l10n = AppLocalizations.of(context);
         final theme = Theme.of(context);
         final colorScheme = theme.colorScheme;
         final isHandsFree = _controller.isHandsFree;
+        final voiceSummary = _localizedVoiceSummary(_controller.settings, l10n);
 
         return Scaffold(
           appBar: AppBar(
@@ -239,9 +261,9 @@ class _ChatScreenState extends State<ChatScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text(
-                      'HomeChat',
-                      style: TextStyle(
+                    Text(
+                      l10n.appTitle,
+                      style: const TextStyle(
                         fontSize: 18,
                         fontWeight: FontWeight.w600,
                       ),
@@ -260,7 +282,7 @@ class _ChatScreenState extends State<ChatScreen> {
                         const SizedBox(width: 4),
                         Flexible(
                           child: Text(
-                            _controller.settings.voiceSummary,
+                            voiceSummary,
                             overflow: TextOverflow.ellipsis,
                             style: theme.textTheme.bodySmall?.copyWith(
                               color: colorScheme.onSurfaceVariant,
@@ -294,19 +316,19 @@ class _ChatScreenState extends State<ChatScreen> {
                     size: 18,
                   ),
                   label: Text(
-                    isHandsFree ? 'Hands-free: on' : 'Hands-free: off',
+                    isHandsFree ? l10n.handsFreeOn : l10n.handsFreeOff,
                   ),
                 ),
               ),
               IconButton(
                 key: const Key('new_conversation_button'),
-                tooltip: 'New conversation',
+                tooltip: l10n.newConversation,
                 onPressed: _controller.newConversation,
                 icon: const Icon(Icons.add_comment_outlined),
               ),
               IconButton(
                 key: const Key('settings_button'),
-                tooltip: 'Settings',
+                tooltip: l10n.settings,
                 onPressed: _openSettings,
                 icon: const Icon(Icons.settings_outlined),
               ),
@@ -318,6 +340,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 child: _controller.log.isEmpty
                     ? _EmptyChatHint(
                         settings: _controller.settings,
+                        voiceSummary: voiceSummary,
                         voicesError: _controller.voicesError,
                         onOpenSettings: _openSettings,
                       )
@@ -349,16 +372,19 @@ class _ChatScreenState extends State<ChatScreen> {
 class _EmptyChatHint extends StatelessWidget {
   const _EmptyChatHint({
     required this.settings,
+    required this.voiceSummary,
     required this.voicesError,
     required this.onOpenSettings,
   });
 
   final AppSettings settings;
+  final String voiceSummary;
   final String? voicesError;
   final VoidCallback onOpenSettings;
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final needsSetup =
@@ -366,6 +392,9 @@ class _EmptyChatHint extends StatelessWidget {
         settings.sttUrl.contains('localhost') ||
         settings.llmUrl.contains('localhost') ||
         settings.ttsUrl.contains('localhost');
+    final modelLabel = settings.llmModel.trim().isEmpty
+        ? l10n.autoModelLabel
+        : settings.llmModel;
 
     return Center(
       child: SingleChildScrollView(
@@ -380,13 +409,13 @@ class _EmptyChatHint extends StatelessWidget {
             ),
             const SizedBox(height: 12),
             Text(
-              'Hold to talk, enable Hands-free, or type below',
+              l10n.emptyHintTitle,
               textAlign: TextAlign.center,
               style: theme.textTheme.titleMedium,
             ),
             const SizedBox(height: 8),
             Text(
-              'Voice: ${settings.voiceSummary} · Model: ${settings.llmModel.trim().isEmpty ? '(auto)' : settings.llmModel}',
+              l10n.emptyHintSubtitle(voiceSummary, modelLabel),
               textAlign: TextAlign.center,
               style: theme.textTheme.bodySmall?.copyWith(
                 color: colorScheme.onSurfaceVariant,
@@ -407,7 +436,7 @@ class _EmptyChatHint extends StatelessWidget {
               OutlinedButton.icon(
                 onPressed: onOpenSettings,
                 icon: const Icon(Icons.settings_outlined, size: 18),
-                label: const Text('Open Settings (URLs & Tokens)'),
+                label: Text(l10n.openSettingsUrlsTokens),
               ),
             ],
           ],
@@ -504,6 +533,7 @@ class _BottomControlDock extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final isRecording = controller.isRecording;
@@ -559,22 +589,25 @@ class _BottomControlDock extends StatelessWidget {
                               color: Colors.white,
                             ),
                             const SizedBox(width: 8),
-                            Text(
-                              controller.isAutoRecording
-                                  ? 'Listening (hands-free)…'
-                                  : isRecording
-                                  ? 'Release to send'
-                                  : controller.isHandsFree &&
-                                        controller.isTurnActive &&
-                                        !controller.settings.handsFreeBargeIn
-                                  ? 'Speaking (mic paused — hold to interrupt)'
-                                  : controller.isHandsFree
-                                  ? 'Hands-free active — just speak'
-                                  : 'Hold to talk',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 16,
-                                fontWeight: FontWeight.w600,
+                            Flexible(
+                              child: Text(
+                                controller.isAutoRecording
+                                    ? l10n.listeningHandsFree
+                                    : isRecording
+                                    ? l10n.releaseToSend
+                                    : controller.isHandsFree &&
+                                          controller.isTurnActive &&
+                                          !controller.settings.handsFreeBargeIn
+                                    ? l10n.speakingMicPaused
+                                    : controller.isHandsFree
+                                    ? l10n.handsFreeActiveSpeak
+                                    : l10n.holdToTalk,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
                             ),
                           ],
@@ -586,7 +619,7 @@ class _BottomControlDock extends StatelessWidget {
                     const SizedBox(width: 8),
                     IconButton.filledTonal(
                       key: const Key('stop_turn_button'),
-                      tooltip: 'Stop speaking',
+                      tooltip: l10n.stopSpeaking,
                       onPressed: () =>
                           controller.interrupt(resumeHandsFree: true),
                       icon: const Icon(Icons.stop_rounded),
@@ -619,7 +652,7 @@ class _BottomControlDock extends StatelessWidget {
                       textInputAction: TextInputAction.send,
                       onSubmitted: (_) => onSubmitText(),
                       decoration: InputDecoration(
-                        hintText: 'Or type a message',
+                        hintText: l10n.typeMessageHint,
                         isDense: true,
                         contentPadding: const EdgeInsets.symmetric(
                           horizontal: 12,
@@ -635,7 +668,7 @@ class _BottomControlDock extends StatelessWidget {
                   FilledButton(
                     key: const Key('send_text_button'),
                     onPressed: onSubmitText,
-                    child: const Text('Send'),
+                    child: Text(l10n.send),
                   ),
                 ],
               ),
@@ -646,7 +679,7 @@ class _BottomControlDock extends StatelessWidget {
                   children: [
                     Expanded(
                       child: Text(
-                        controller.statusText,
+                        l10n.translateStatus(controller.statusText),
                         key: const Key('status_text'),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
@@ -657,7 +690,7 @@ class _BottomControlDock extends StatelessWidget {
                     ),
                     if (controller.isCompacting)
                       Text(
-                        'Compacting…',
+                        l10n.compacting,
                         style: theme.textTheme.labelSmall?.copyWith(
                           color: colorScheme.primary,
                         ),
