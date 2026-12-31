@@ -31,12 +31,16 @@ make build-ios-sim  # iOS simulator build
 make build-apk      # Android release APK
 ```
 
-You can optionally pre-populate default endpoints or tokens at build/run time using Makefile variables:
+You can pre-populate default endpoints and tokens from exported environment variables (supporting both `STT_*` / `LLM_*` / `TTS_*` / `VOICE` and `ray-images`'s `CHAT_*` names) or from a gitignored `.env.local` file (`ENV_FILE=.env.local`). The `Makefile` passes them via a temporary `chmod 600` file with `--dart-define-from-file`, so tokens never appear in command-line arguments or process listings:
 
 ```bash
-make run-android \
-  STT_URL=https://stt.example/v1 \
-  LLM_URL=https://llm.example/v1 \
-  TTS_URL=https://tts.example/v1 \
-  LLM_MODEL=qwen3.5-9b-q8-uncensored
+export CHAT_STT_URL=https://stt.example/v1
+export CHAT_STT_TOKEN=...
+export CHAT_LLM_URL=https://llm.example/v1
+export CHAT_LLM_TOKEN=...
+export CHAT_TTS_URL=https://tts.example/v1
+export CHAT_TTS_TOKEN=...
+make run-android
 ```
+
+Or store the same `KEY=VALUE` lines in `.env.local` (gitignored) and run `make run-android` / `make run-ios`.
