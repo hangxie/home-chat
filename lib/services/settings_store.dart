@@ -40,6 +40,7 @@ class AppSettings {
     this.ttsInstructions = '',
     this.ttsSeed,
     this.systemPrompt = '',
+    this.handsFreeBargeIn = false,
   });
 
   final String sttUrl;
@@ -69,6 +70,7 @@ class AppSettings {
   final int? ttsSeed;
 
   final String systemPrompt;
+  final bool handsFreeBargeIn;
 
   String get normalizedSttUrl => normalizeBaseUrl(sttUrl);
   String get normalizedLlmUrl => normalizeBaseUrl(llmUrl);
@@ -133,6 +135,7 @@ class AppSettings {
     int? ttsSeed,
     bool clearTtsSeed = false,
     String? systemPrompt,
+    bool? handsFreeBargeIn,
   }) {
     return AppSettings(
       sttUrl: sttUrl ?? this.sttUrl,
@@ -157,6 +160,7 @@ class AppSettings {
       ttsInstructions: ttsInstructions ?? this.ttsInstructions,
       ttsSeed: clearTtsSeed ? null : (ttsSeed ?? this.ttsSeed),
       systemPrompt: systemPrompt ?? this.systemPrompt,
+      handsFreeBargeIn: handsFreeBargeIn ?? this.handsFreeBargeIn,
     );
   }
 
@@ -241,6 +245,7 @@ class SettingsStore {
   static const _kTtsInstructions = 'tts_instructions';
   static const _kTtsSeed = 'tts_seed';
   static const _kSystemPrompt = 'system_prompt';
+  static const _kHandsFreeBargeIn = 'hands_free_barge_in';
 
   static const _kSttToken = 'home_chat_stt_token';
   static const _kLlmToken = 'home_chat_llm_token';
@@ -286,6 +291,7 @@ class SettingsStore {
       ttsInstructions: _prefs.getString(_kTtsInstructions) ?? '',
       ttsSeed: _prefs.getInt(_kTtsSeed),
       systemPrompt: _prefs.getString(_kSystemPrompt) ?? '',
+      handsFreeBargeIn: _prefs.getBool(_kHandsFreeBargeIn) ?? false,
     );
   }
 
@@ -313,6 +319,7 @@ class SettingsStore {
       else
         _prefs.remove(_kTtsSeed),
       _prefs.setString(_kSystemPrompt, settings.systemPrompt),
+      _prefs.setBool(_kHandsFreeBargeIn, settings.handsFreeBargeIn),
       _writeToken(_kSttToken, settings.sttToken),
       _writeToken(_kLlmToken, settings.llmToken),
       _writeToken(_kTtsToken, settings.ttsToken),

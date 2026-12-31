@@ -37,6 +37,8 @@ class _FakeAudioSession implements AudioSessionConfigurator {
 class _FakeAudioCapture implements AudioCapture {
   StreamController<Uint8List>? _controller;
   Completer<bool>? permissionGate;
+  int startCount = 0;
+  int stopCount = 0;
 
   @override
   Future<bool> hasPermission() async {
@@ -46,6 +48,7 @@ class _FakeAudioCapture implements AudioCapture {
 
   @override
   Future<Stream<Uint8List>> startPcmStream({int sampleRate = 16000}) async {
+    startCount++;
     _controller = StreamController<Uint8List>.broadcast();
     return _controller!.stream;
   }
@@ -54,8 +57,15 @@ class _FakeAudioCapture implements AudioCapture {
     _controller?.add(bytes);
   }
 
+  /// Simulate the OS/emulator unexpectedly closing the audio stream.
+  Future<void> simulateUnexpectedClose() async {
+    await _controller?.close();
+    _controller = null;
+  }
+
   @override
   Future<void> stop() async {
+    stopCount++;
     await _controller?.close();
     _controller = null;
   }
@@ -404,5 +414,35 @@ void main() {
     );
     await controller.refreshLlmModels(silent: true);
     expect(controller.settings.llmModel, 'served-qwen-model');
+  });
+
+  test(
+    'half-duplex hands-free pauses mic during turn and resumes cleanly after',
+    () async {
+      await controller.toggleHandsFree();
+      expect(capture.startCount, 1);
+      expect(controller.settings.handsFreeBargeIn, isFalse);
+
+      await controller.sendText('Hello');
+
+      // Mic was stopped for the turn, then restarted after the 250 ms cooldown.
+      expect(capture.stopCount, greaterThanOrEqualTo(1));
+      expect(capture.startCount, 2);
+      expect(controller.isHandsFree, isTrue);
+      expect(controller.statusText, 'Hands-free: listening for speech');
+    },
+  );
+
+  test('unexpected mic stream close recovers automatically while hands-free is idle', () async {
+    await controller.toggleHandsFree();
+    expect(capture.startCount, 1);
+
+    await capture.simulateUnexpectedClose();
+    for (var i = 0; i < 20 && capture.startCount < 2; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+
+    expect(capture.startCount, 2);
+    expect(controller.isHandsFree, isTrue);
   });
 }

@@ -50,6 +50,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late bool _xVectorOnlyMode;
   late String _ttsTaskType;
   late double _ttsSpeed;
+  late bool _handsFreeBargeIn;
 
   bool _showSttToken = false;
   bool _showLlmToken = false;
@@ -106,6 +107,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _xVectorOnlyMode = s.xVectorOnlyMode;
     _ttsTaskType = s.ttsTaskType;
     _ttsSpeed = s.ttsSpeed.clamp(0.25, 4.0);
+    _handsFreeBargeIn = s.handsFreeBargeIn;
   }
 
   @override
@@ -166,6 +168,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ttsInstructions: _ttsInstructionsCtrl.text,
       ttsSeed: seed,
       systemPrompt: _systemPromptCtrl.text,
+      handsFreeBargeIn: _handsFreeBargeIn,
     );
   }
 
@@ -608,6 +611,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                 ),
               ],
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Hands-free voice barge-in'),
+                subtitle: const Text(
+                  'Keep mic live while speaking to interrupt by voice (best with headphones; off prevents speaker echo loops)',
+                ),
+                value: _handsFreeBargeIn,
+                onChanged: (v) => setState(() => _handsFreeBargeIn = v),
+              ),
               const SizedBox(height: 8),
               ExpansionTile(
                 tilePadding: EdgeInsets.zero,

@@ -359,7 +359,7 @@ class ChatController extends ChangeNotifier {
 
   /// Barge-in: cancel in-flight STT/LLM/TTS requests, stop PCM playback immediately,
   /// and preserve what was spoken so far in the conversation history.
-  Future<void> interrupt() async {
+  Future<void> interrupt({bool resumeHandsFree = false}) async {
     final turn = _activeTurn;
     if (turn != null) {
       turn.cancelled = true;
@@ -369,11 +369,15 @@ class ChatController extends ChangeNotifier {
     if (turn != null && _activeTurn == turn) {
       _finishTurn(turn, interrupted: true);
     }
+    if (resumeHandsFree && _isHandsFree && !_isManualRecording) {
+      await _resumeHandsFreeMic();
+      if (_activeTurn == null) _setIdleStatus();
+    }
   }
 
   /// Reset conversation history, summary, and visible chat log.
   Future<void> newConversation() async {
-    await interrupt();
+    await interrupt(resumeHandsFree: true);
     _history = [];
     _summary = '';
     _log.clear();
@@ -400,23 +404,79 @@ class ChatController extends ChangeNotifier {
         onError: (Object error) {
           _setStatus('Microphone error: $error');
         },
+        onDone: _onMicStreamClosed,
       );
       return true;
     } catch (e) {
+      _micActive = false;
       _setStatus('Microphone unavailable: $e');
       return false;
     }
   }
 
-  Future<void> _stopMicStream() async {
+  void _onMicStreamClosed() {
     if (!_micActive) return;
     _micActive = false;
-    await _micSub?.cancel();
     _micSub = null;
+    if (_isManualRecording) {
+      _isManualRecording = false;
+      _utteranceChunks.clear();
+      _meterLevel = 0;
+      notifyListeners();
+    }
+    // If the OS/emulator unexpectedly closed the stream while Hands-free is idle,
+    // recover transparently (rate-limited so a broken audio driver cannot spin).
+    final now = DateTime.now();
+    final cooledDown =
+        _lastMicRecoveryAt == null ||
+        now.difference(_lastMicRecoveryAt!) >= const Duration(seconds: 2);
+    final shouldListen =
+        _isHandsFree &&
+        (_settings.handsFreeBargeIn || _activeTurn == null) &&
+        !_recoveringMic &&
+        cooledDown;
+    if (shouldListen) {
+      _lastMicRecoveryAt = now;
+      unawaited(_resumeHandsFreeMic());
+    }
+  }
+
+  Future<void> _stopMicStream() async {
+    if (!_micActive && _micSub == null) return;
+    _micActive = false;
+    final sub = _micSub;
+    _micSub = null;
+    await sub?.cancel();
     try {
       await _audioCapture.stop();
     } catch (_) {
       // Ignore stop errors if recorder already stopped.
+    }
+  }
+
+  Future<void> _resumeHandsFreeMic() async {
+    if (_recoveringMic || !_isHandsFree || _isManualRecording) return;
+    if (!_settings.handsFreeBargeIn && _activeTurn != null) return;
+    _recoveringMic = true;
+    try {
+      _vad.resetAll();
+      _zeroSilenceSeconds = 0;
+      var ok = await _ensureMicStream();
+      if (!ok && _isHandsFree) {
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        if (_isHandsFree &&
+            (_settings.handsFreeBargeIn || _activeTurn == null)) {
+          ok = await _ensureMicStream();
+        }
+      }
+      if (!ok && _isHandsFree) {
+        _isHandsFree = false;
+        _meterLevel = 0;
+        await _wakeLock.setEnabled(false);
+        notifyListeners();
+      }
+    } finally {
+      _recoveringMic = false;
     }
   }
 
@@ -432,6 +492,12 @@ class ChatController extends ChangeNotifier {
     }
 
     if (!_isHandsFree) return;
+
+    // In echo-safe half-duplex mode (default), ignore mic input while a turn is active.
+    if (!_settings.handsFreeBargeIn &&
+        (_activeTurn != null || _pcmPlayer.isPlaying)) {
+      return;
+    }
 
     // On some Android emulators (ranchu HAL), tearing down AudioTrack after a
     // reply can wedge an open AudioRecord stream into emitting pure digital zeros.
@@ -492,6 +558,12 @@ class ChatController extends ChangeNotifier {
           sampleRate: AppConstants.sttSampleRate,
         );
         if (id == _utteranceId) {
+          // Pause mic in echo-safe half-duplex mode before playback starts so
+          // loudspeaker output cannot trigger self-interruption loops.
+          if (!_settings.handsFreeBargeIn) {
+            _meterLevel = 0;
+            unawaited(_stopMicStream());
+          }
           unawaited(_runTurn(wavBytes: wavBytes, releasedAt: DateTime.now()));
         }
       } else {
@@ -528,6 +600,13 @@ class ChatController extends ChangeNotifier {
       await _audioSession.ensureConfigured();
     } catch (_) {
       // Non-fatal in headless tests or devices where audio session is already active.
+    }
+
+    // In echo-safe half-duplex mode, pause hands-free mic during the turn so
+    // TTS loudspeaker audio cannot echo back into the microphone.
+    if (_isHandsFree && !_settings.handsFreeBargeIn) {
+      _meterLevel = 0;
+      await _stopMicStream();
     }
 
     final cancelToken = CancelToken();
@@ -722,6 +801,23 @@ class ChatController extends ChangeNotifier {
         _setStatus('Error: $e');
         await interrupt();
       }
+    } finally {
+      // Resume hands-free listening after a brief room-echo cooldown when this turn ends.
+      if (_isHandsFree &&
+          !_settings.handsFreeBargeIn &&
+          _activeTurn == null &&
+          !_isManualRecording) {
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+        if (_isHandsFree &&
+            !_settings.handsFreeBargeIn &&
+            _activeTurn == null &&
+            !_isManualRecording) {
+          await _resumeHandsFreeMic();
+          if (_isHandsFree && _activeTurn == null) {
+            _setIdleStatus();
+          }
+        }
+      }
     }
   }
 
@@ -817,6 +913,13 @@ class ChatController extends ChangeNotifier {
     notifyListeners();
     final sentCount = pastSnapshot.length;
     final convId = _conversationId;
+    // In echo-safe half-duplex mode, pause hands-free mic during the turn so
+    // TTS loudspeaker audio cannot echo back into the microphone.
+    if (_isHandsFree && !_settings.handsFreeBargeIn) {
+      _meterLevel = 0;
+      await _stopMicStream();
+    }
+
     final cancelToken = CancelToken();
 
     try {

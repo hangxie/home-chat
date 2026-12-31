@@ -34,18 +34,25 @@ class _NoopSession implements AudioSessionConfigurator {
 }
 
 class _NoopCapture implements AudioCapture {
+  StreamController<Uint8List>? _controller;
+
   @override
-  Future<void> dispose() async {}
+  Future<void> dispose() => stop();
 
   @override
   Future<bool> hasPermission() async => true;
 
   @override
-  Future<Stream<Uint8List>> startPcmStream({int sampleRate = 16000}) async =>
-      const Stream<Uint8List>.empty();
+  Future<Stream<Uint8List>> startPcmStream({int sampleRate = 16000}) async {
+    _controller = StreamController<Uint8List>.broadcast();
+    return _controller!.stream;
+  }
 
   @override
-  Future<void> stop() async {}
+  Future<void> stop() async {
+    await _controller?.close();
+    _controller = null;
+  }
 }
 
 class _NoopPlayer implements PcmPlayback {

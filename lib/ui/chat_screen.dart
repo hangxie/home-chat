@@ -564,6 +564,10 @@ class _BottomControlDock extends StatelessWidget {
                                   ? 'Listening (hands-free)…'
                                   : isRecording
                                   ? 'Release to send'
+                                  : controller.isHandsFree &&
+                                        controller.isTurnActive &&
+                                        !controller.settings.handsFreeBargeIn
+                                  ? 'Speaking (mic paused — hold to interrupt)'
                                   : controller.isHandsFree
                                   ? 'Hands-free active — just speak'
                                   : 'Hold to talk',
@@ -583,7 +587,8 @@ class _BottomControlDock extends StatelessWidget {
                     IconButton.filledTonal(
                       key: const Key('stop_turn_button'),
                       tooltip: 'Stop speaking',
-                      onPressed: controller.interrupt,
+                      onPressed: () =>
+                          controller.interrupt(resumeHandsFree: true),
                       icon: const Icon(Icons.stop_rounded),
                     ),
                   ],
