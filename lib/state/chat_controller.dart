@@ -529,6 +529,7 @@ class ChatController extends ChangeNotifier {
       pcmBytes,
       manualRecording: false,
       isBotPlaying: _pcmPlayer.isPlaying,
+      hangoverSeconds: _settings.handsFreeHangoverSeconds,
     );
 
     if (result.startedSpeech) {

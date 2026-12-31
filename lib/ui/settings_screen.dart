@@ -51,6 +51,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late String _ttsTaskType;
   late double _ttsSpeed;
   late bool _handsFreeBargeIn;
+  late double _handsFreeHangoverSeconds;
 
   bool _showSttToken = false;
   bool _showLlmToken = false;
@@ -108,6 +109,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _ttsTaskType = s.ttsTaskType;
     _ttsSpeed = s.ttsSpeed.clamp(0.25, 4.0);
     _handsFreeBargeIn = s.handsFreeBargeIn;
+    _handsFreeHangoverSeconds = s.handsFreeHangoverSeconds.clamp(0.5, 4.0);
   }
 
   @override
@@ -169,6 +171,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ttsSeed: seed,
       systemPrompt: _systemPromptCtrl.text,
       handsFreeBargeIn: _handsFreeBargeIn,
+      handsFreeHangoverSeconds: _handsFreeHangoverSeconds,
     );
   }
 
@@ -619,6 +622,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 value: _handsFreeBargeIn,
                 onChanged: (v) => setState(() => _handsFreeBargeIn = v),
+              ),
+              Row(
+                children: [
+                  Text(
+                    'Silence pause: ${_handsFreeHangoverSeconds.toStringAsFixed(1)} s',
+                  ),
+                  Expanded(
+                    child: Slider(
+                      min: 0.5,
+                      max: 4.0,
+                      divisions: 35,
+                      value: _handsFreeHangoverSeconds.clamp(0.5, 4.0),
+                      onChanged: (v) =>
+                          setState(() => _handsFreeHangoverSeconds = v),
+                    ),
+                  ),
+                ],
+              ),
+              Text(
+                'How long hands-free waits after you pause before sending your speech.',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                ),
               ),
               const SizedBox(height: 8),
               ExpansionTile(

@@ -56,9 +56,22 @@ void main() {
           vad.processPcm16(loud, manualRecording: false, isBotPlaying: false);
         }
 
-        // Feed 0.85 s of quiet (17 frames of 50 ms) to trigger hangover end.
+        // A 1.0 s mid-sentence pause (20 frames of 50 ms) must NOT cut off speech under the 1.5 s default.
+        for (var i = 0; i < 20; i++) {
+          final r = vad.processPcm16(
+            quiet,
+            manualRecording: false,
+            isBotPlaying: false,
+          );
+          expect(r.endedSpeech, isFalse);
+        }
+
+        // Resume speaking briefly, then pause for 1.55 s (31 frames of 50 ms) to trigger hangover end.
+        for (var i = 0; i < 3; i++) {
+          vad.processPcm16(loud, manualRecording: false, isBotPlaying: false);
+        }
         VadResult? ended;
-        for (var i = 0; i < 18; i++) {
+        for (var i = 0; i < 32; i++) {
           final r = vad.processPcm16(
             quiet,
             manualRecording: false,
@@ -117,7 +130,7 @@ void main() {
       expect(vad.isAutoRecording, isTrue);
 
       VadResult? ended;
-      for (var i = 0; i < 18; i++) {
+      for (var i = 0; i < 32; i++) {
         final r = vad.processPcm16(
           quiet,
           manualRecording: false,

@@ -10,9 +10,9 @@ class VadConfig {
     this.onsetPlayingSeconds = 0.35,
     this.ratio = 3.0,
     this.ratioPlaying = 6.0,
-    this.keepRatio = 2.0,
+    this.keepRatio = 1.5,
     this.minLevel = 0.01,
-    this.hangoverSeconds = 0.8,
+    this.hangoverSeconds = 1.5,
     this.minSpeechSeconds = 0.3,
     this.maxUtteranceSeconds = 30.0,
     this.floorUpSeconds = 3.0,
@@ -121,6 +121,7 @@ class VadDetector {
     Uint8List pcmBytes, {
     required bool manualRecording,
     required bool isBotPlaying,
+    double? hangoverSeconds,
   }) {
     final sampleCount = pcmBytes.length ~/ 2;
     if (sampleCount == 0) {
@@ -173,7 +174,7 @@ class VadDetector {
       }
     } else if (_autoRecording) {
       final keepThreshold = math.max(
-        config.minLevel * 0.6,
+        config.minLevel * 0.5,
         _floor * config.keepRatio,
       );
       if (rms > keepThreshold) {
@@ -184,7 +185,8 @@ class VadDetector {
       }
       _length += dt;
 
-      if (_silence >= config.hangoverSeconds ||
+      final effectiveHangover = hangoverSeconds ?? config.hangoverSeconds;
+      if (_silence >= effectiveHangover ||
           _length >= config.maxUtteranceSeconds) {
         endedSpeech = true;
         keepUtterance = _voiced >= config.minSpeechSeconds;

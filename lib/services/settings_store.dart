@@ -41,6 +41,7 @@ class AppSettings {
     this.ttsSeed,
     this.systemPrompt = '',
     this.handsFreeBargeIn = false,
+    this.handsFreeHangoverSeconds = 1.5,
   });
 
   final String sttUrl;
@@ -71,6 +72,7 @@ class AppSettings {
 
   final String systemPrompt;
   final bool handsFreeBargeIn;
+  final double handsFreeHangoverSeconds;
 
   String get normalizedSttUrl => normalizeBaseUrl(sttUrl);
   String get normalizedLlmUrl => normalizeBaseUrl(llmUrl);
@@ -136,6 +138,7 @@ class AppSettings {
     bool clearTtsSeed = false,
     String? systemPrompt,
     bool? handsFreeBargeIn,
+    double? handsFreeHangoverSeconds,
   }) {
     return AppSettings(
       sttUrl: sttUrl ?? this.sttUrl,
@@ -161,6 +164,8 @@ class AppSettings {
       ttsSeed: clearTtsSeed ? null : (ttsSeed ?? this.ttsSeed),
       systemPrompt: systemPrompt ?? this.systemPrompt,
       handsFreeBargeIn: handsFreeBargeIn ?? this.handsFreeBargeIn,
+      handsFreeHangoverSeconds:
+          handsFreeHangoverSeconds ?? this.handsFreeHangoverSeconds,
     );
   }
 
@@ -246,6 +251,7 @@ class SettingsStore {
   static const _kTtsSeed = 'tts_seed';
   static const _kSystemPrompt = 'system_prompt';
   static const _kHandsFreeBargeIn = 'hands_free_barge_in';
+  static const _kHandsFreeHangoverSeconds = 'hands_free_hangover_seconds';
 
   static const _kSttToken = 'home_chat_stt_token';
   static const _kLlmToken = 'home_chat_llm_token';
@@ -292,6 +298,8 @@ class SettingsStore {
       ttsSeed: _prefs.getInt(_kTtsSeed),
       systemPrompt: _prefs.getString(_kSystemPrompt) ?? '',
       handsFreeBargeIn: _prefs.getBool(_kHandsFreeBargeIn) ?? false,
+      handsFreeHangoverSeconds:
+          (_prefs.getDouble(_kHandsFreeHangoverSeconds) ?? 1.5).clamp(0.5, 4.0),
     );
   }
 
@@ -320,6 +328,10 @@ class SettingsStore {
         _prefs.remove(_kTtsSeed),
       _prefs.setString(_kSystemPrompt, settings.systemPrompt),
       _prefs.setBool(_kHandsFreeBargeIn, settings.handsFreeBargeIn),
+      _prefs.setDouble(
+        _kHandsFreeHangoverSeconds,
+        settings.handsFreeHangoverSeconds,
+      ),
       _writeToken(_kSttToken, settings.sttToken),
       _writeToken(_kLlmToken, settings.llmToken),
       _writeToken(_kTtsToken, settings.ttsToken),
