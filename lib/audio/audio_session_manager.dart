@@ -1,16 +1,17 @@
 import 'package:audio_session/audio_session.dart';
 
-/// Configures the OS audio session for full-duplex voice chat with hardware AEC.
+/// Configures the OS audio session for voice chat (full-duplex hardware AEC when
+/// [voiceCommunication] is true, or clean media/speech routing otherwise).
 abstract class AudioSessionConfigurator {
-  Future<void> ensureConfigured();
+  Future<void> ensureConfigured({bool voiceCommunication = false});
 }
 
 class NativeAudioSessionConfigurator implements AudioSessionConfigurator {
-  bool _configured = false;
+  bool? _configuredVoiceComm;
 
   @override
-  Future<void> ensureConfigured() async {
-    if (_configured) return;
+  Future<void> ensureConfigured({bool voiceCommunication = false}) async {
+    if (_configuredVoiceComm == voiceCommunication) return;
     final session = await AudioSession.instance;
     await session.configure(
       AudioSessionConfiguration(
@@ -23,16 +24,18 @@ class NativeAudioSessionConfigurator implements AudioSessionConfigurator {
         avAudioSessionRouteSharingPolicy:
             AVAudioSessionRouteSharingPolicy.defaultPolicy,
         avAudioSessionSetActiveOptions: AVAudioSessionSetActiveOptions.none,
-        androidAudioAttributes: const AndroidAudioAttributes(
+        androidAudioAttributes: AndroidAudioAttributes(
           contentType: AndroidAudioContentType.speech,
           flags: AndroidAudioFlags.none,
-          usage: AndroidAudioUsage.voiceCommunication,
+          usage: voiceCommunication
+              ? AndroidAudioUsage.voiceCommunication
+              : AndroidAudioUsage.media,
         ),
         androidAudioFocusGainType: AndroidAudioFocusGainType.gain,
         androidWillPauseWhenDucked: false,
       ),
     );
     await session.setActive(true);
-    _configured = true;
+    _configuredVoiceComm = voiceCommunication;
   }
 }

@@ -160,9 +160,14 @@ class ChatController extends ChangeNotifier {
     final llmChanged =
         next.normalizedLlmUrl != _settings.normalizedLlmUrl ||
         next.llmToken != _settings.llmToken;
+    final bargeInChanged = next.handsFreeBargeIn != _settings.handsFreeBargeIn;
     _settings = next;
     await _settingsStore.save(next);
     notifyListeners();
+    if (bargeInChanged && _isHandsFree && _activeTurn == null) {
+      await _stopMicStream();
+      await _resumeHandsFreeMic();
+    }
     await Future.wait([
       if (ttsChanged) refreshVoices(silent: true),
       if (llmChanged) refreshLlmModels(silent: true),
@@ -389,7 +394,8 @@ class ChatController extends ChangeNotifier {
   Future<bool> _ensureMicStream() async {
     if (_micActive) return true;
     try {
-      await _audioSession.ensureConfigured();
+      final useVoiceComm = _settings.handsFreeBargeIn;
+      await _audioSession.ensureConfigured(voiceCommunication: useVoiceComm);
       final permitted = await _audioCapture.hasPermission();
       if (!permitted) {
         _setStatus('Microphone permission denied.');
@@ -397,6 +403,7 @@ class ChatController extends ChangeNotifier {
       }
       final stream = await _audioCapture.startPcmStream(
         sampleRate: AppConstants.sttSampleRate,
+        voiceCommunication: useVoiceComm,
       );
       _micActive = true;
       _micSub = stream.listen(
@@ -598,7 +605,9 @@ class ChatController extends ChangeNotifier {
   }) async {
     await interrupt();
     try {
-      await _audioSession.ensureConfigured();
+      await _audioSession.ensureConfigured(
+        voiceCommunication: _settings.handsFreeBargeIn,
+      );
     } catch (_) {
       // Non-fatal in headless tests or devices where audio session is already active.
     }
@@ -852,6 +861,7 @@ class ChatController extends ChangeNotifier {
           await _pcmPlayer.enqueue(
             audio.pcmBytes,
             sampleRate: audio.sampleRate,
+            voiceCommunication: _settings.handsFreeBargeIn,
           );
         }
         index++;

@@ -31,7 +31,7 @@ class _InMemoryTokenStorage implements TokenStorage {
 
 class _FakeAudioSession implements AudioSessionConfigurator {
   @override
-  Future<void> ensureConfigured() async {}
+  Future<void> ensureConfigured({bool voiceCommunication = false}) async {}
 }
 
 class _FakeAudioCapture implements AudioCapture {
@@ -47,7 +47,10 @@ class _FakeAudioCapture implements AudioCapture {
   }
 
   @override
-  Future<Stream<Uint8List>> startPcmStream({int sampleRate = 16000}) async {
+  Future<Stream<Uint8List>> startPcmStream({
+    int sampleRate = 16000,
+    bool voiceCommunication = false,
+  }) async {
     startCount++;
     _controller = StreamController<Uint8List>.broadcast();
     return _controller!.stream;
@@ -83,7 +86,11 @@ class _FakePcmPlayer implements PcmPlayback {
   bool get isPlaying => _playing;
 
   @override
-  Future<void> enqueue(Uint8List pcmBytes, {int sampleRate = 24000}) async {
+  Future<void> enqueue(
+    Uint8List pcmBytes, {
+    int sampleRate = 24000,
+    bool voiceCommunication = false,
+  }) async {
     _playing = true;
     playedChunks.add(pcmBytes);
   }

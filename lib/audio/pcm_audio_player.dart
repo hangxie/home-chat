@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'dart:collection';
-import 'dart:typed_data';
+import 'dart:typed_data' show BytesBuilder;
 
-import 'package:flutter_pcm_sound/flutter_pcm_sound.dart';
+import 'package:flutter/services.dart';
 
 import '../core/constants.dart';
 
@@ -12,58 +12,71 @@ abstract class PcmPlayback {
   Future<void> enqueue(
     Uint8List pcmBytes, {
     int sampleRate = AppConstants.ttsSampleRate,
+    bool voiceCommunication = false,
   });
   Future<void> finishStream();
   Future<void> stop();
   Future<void> dispose();
 }
 
-/// Low-level wrapper over `FlutterPcmSound` static methods so playback logic is unit-testable.
+/// Native MethodChannel backend for Android (`AudioTrack`) and iOS (`AVAudioEngine`).
 abstract class PcmSoundBackend {
-  Future<void> setLogLevel(LogLevel level);
   Future<void> setup({
     required int sampleRate,
     required int channelCount,
-    required IosAudioCategory iosAudioCategory,
+    required bool voiceCommunication,
   });
-  Future<void> setFeedThreshold(int threshold);
-  void setFeedCallback(void Function(int remainingFrames)? callback);
-  Future<void> feed(PcmArrayInt16 buffer);
+  void setOnDrainedCallback(VoidCallback? callback);
+  Future<void> feed(Uint8List pcmBytes);
   Future<void> release();
 }
 
 class NativePcmSoundBackend implements PcmSoundBackend {
-  @override
-  Future<void> setLogLevel(LogLevel level) =>
-      FlutterPcmSound.setLogLevel(level);
+  static const MethodChannel _channel = MethodChannel(
+    'com.xiehang.home_chat/pcm_player',
+  );
+
+  VoidCallback? _onDrained;
 
   @override
   Future<void> setup({
     required int sampleRate,
     required int channelCount,
-    required IosAudioCategory iosAudioCategory,
-  }) => FlutterPcmSound.setup(
-    sampleRate: sampleRate,
-    channelCount: channelCount,
-    iosAudioCategory: iosAudioCategory,
-  );
+    required bool voiceCommunication,
+  }) async {
+    await _channel.invokeMethod<bool>('setup', {
+      'sample_rate': sampleRate,
+      'num_channels': channelCount,
+      'voice_communication': voiceCommunication,
+    });
+  }
 
   @override
-  Future<void> setFeedThreshold(int threshold) =>
-      FlutterPcmSound.setFeedThreshold(threshold);
+  void setOnDrainedCallback(VoidCallback? callback) {
+    _onDrained = callback;
+    _channel.setMethodCallHandler(callback == null ? null : _handleCall);
+  }
+
+  Future<dynamic> _handleCall(MethodCall call) async {
+    if (call.method == 'onDrained') {
+      _onDrained?.call();
+    }
+  }
 
   @override
-  void setFeedCallback(void Function(int remainingFrames)? callback) =>
-      FlutterPcmSound.setFeedCallback(callback);
+  Future<void> feed(Uint8List pcmBytes) async {
+    await _channel.invokeMethod<bool>('feed', {'buffer': pcmBytes});
+  }
 
   @override
-  Future<void> feed(PcmArrayInt16 buffer) => FlutterPcmSound.feed(buffer);
-
-  @override
-  Future<void> release() => FlutterPcmSound.release();
+  Future<void> release() async {
+    await _channel.invokeMethod<bool>('release');
+  }
 }
 
-/// Real-time 24 kHz 16-bit mono PCM audio player backed by `flutter_pcm_sound`.
+/// Real-time 24 kHz 16-bit mono PCM audio player backed by our native
+/// Android `AudioTrack` (`USAGE_VOICE_COMMUNICATION` / `USAGE_MEDIA`) and
+/// iOS `AVAudioEngine` (`AVAudioPlayerNode`) player channel.
 class FlutterPcmAudioPlayer implements PcmPlayback {
   FlutterPcmAudioPlayer({
     PcmSoundBackend? backend,
@@ -77,6 +90,7 @@ class FlutterPcmAudioPlayer implements PcmPlayback {
   int? _carryByte;
   bool _initialized = false;
   int _sampleRate = AppConstants.ttsSampleRate;
+  bool _voiceCommunication = false;
   bool _isPlaying = false;
   bool _feeding = false;
   bool _streamFinished = false;
@@ -92,20 +106,26 @@ class FlutterPcmAudioPlayer implements PcmPlayback {
   @override
   bool get isPlaying => _isPlaying;
 
-  Future<void> _ensureInitialized(int sampleRate) async {
-    if (_initialized && _sampleRate == sampleRate) return;
+  Future<void> _ensureInitialized(
+    int sampleRate,
+    bool voiceCommunication,
+  ) async {
+    if (_initialized &&
+        _sampleRate == sampleRate &&
+        _voiceCommunication == voiceCommunication) {
+      return;
+    }
     if (_initialized) {
       await _releaseNative();
     }
-    await _backend.setLogLevel(LogLevel.none);
+    _backend.setOnDrainedCallback(_onNativeDrained);
     await _backend.setup(
       sampleRate: sampleRate,
       channelCount: 1,
-      iosAudioCategory: IosAudioCategory.playAndRecord,
+      voiceCommunication: voiceCommunication,
     );
-    await _backend.setFeedThreshold(sampleRate ~/ 5);
-    _backend.setFeedCallback(_onFeed);
     _sampleRate = sampleRate;
+    _voiceCommunication = voiceCommunication;
     _initialized = true;
   }
 
@@ -113,12 +133,13 @@ class FlutterPcmAudioPlayer implements PcmPlayback {
   Future<void> enqueue(
     Uint8List pcmBytes, {
     int sampleRate = AppConstants.ttsSampleRate,
+    bool voiceCommunication = false,
   }) async {
     if (pcmBytes.isEmpty) return;
     _streamFinished = false;
     _fallbackDrainTimer?.cancel();
     _fallbackDrainTimer = null;
-    await _ensureInitialized(sampleRate);
+    await _ensureInitialized(sampleRate, voiceCommunication);
 
     // Align to 2-byte 16-bit PCM sample boundary across arbitrary SSE chunk splits.
     Uint8List aligned;
@@ -153,7 +174,6 @@ class FlutterPcmAudioPlayer implements PcmPlayback {
 
     if (!_nativeDrained) {
       _drainCompleter ??= Completer<void>();
-      // Guard against missed zero-frame callbacks on any platform audio HAL.
       final now = DateTime.now();
       final remaining = _playbackEndsAt != null && _playbackEndsAt!.isAfter(now)
           ? _playbackEndsAt!.difference(now)
@@ -170,8 +190,6 @@ class FlutterPcmAudioPlayer implements PcmPlayback {
 
     if (gen != _generation || !_streamFinished) return;
 
-    // Allow the OS hardware AudioTrack/AVAudioEngine buffer to finish playing out
-    // the final samples before releasing the track so AudioTrack doesn't underrun.
     if (_hardwareTailBuffer > Duration.zero) {
       await Future<void>.delayed(_hardwareTailBuffer);
     }
@@ -182,16 +200,14 @@ class FlutterPcmAudioPlayer implements PcmPlayback {
     await _releaseNative();
   }
 
-  void _onFeed(int remainingFrames) {
+  void _onNativeDrained() {
     if (!_initialized) return;
-    if (remainingFrames == 0) {
-      _nativeDrained = true;
-    }
+    _nativeDrained = true;
     if (_queue.isNotEmpty) {
       unawaited(_pump());
       return;
     }
-    if (remainingFrames == 0 && _streamFinished && !_feeding) {
+    if (_streamFinished && !_feeding) {
       _completeDrain();
     }
   }
@@ -219,9 +235,7 @@ class FlutterPcmAudioPlayer implements PcmPlayback {
         );
 
         _nativeDrained = false;
-        // Guarantee a fresh ByteBuffer starting at offset 0 for FlutterPcmSound.feed().
-        final exact = Uint8List.fromList(bytes);
-        await _backend.feed(PcmArrayInt16(bytes: exact.buffer.asByteData()));
+        await _backend.feed(Uint8List.fromList(bytes));
       }
     } finally {
       _feeding = false;
@@ -252,7 +266,7 @@ class FlutterPcmAudioPlayer implements PcmPlayback {
   Future<void> _releaseNative() async {
     if (!_initialized) return;
     _initialized = false;
-    _backend.setFeedCallback(null);
+    _backend.setOnDrainedCallback(null);
     try {
       await _backend.release();
     } catch (_) {
