@@ -946,6 +946,12 @@
       const cfgRes = await fetch('/api/config');
       if (cfgRes.ok) {
         serverConfig = await cfgRes.json();
+        const version = serverConfig.version || '';
+        $('serverVersion').title = version;
+        const clean = version.replace(/\+dirty$/, '');
+        const revision = clean.match(/-([0-9a-f]{12})$/);
+        const label = revision ? revision[1] : clean.replace(/^(?=\d)/, 'v');
+        $('serverVersion').textContent = label + (version === clean ? '' : '*');
         const def = serverConfig.defaults || {};
         if (!$('maxTokensInput').value) $('maxTokensInput').value = def.max_tokens || 512;
         if (!$('contextTokensInput').value) $('contextTokensInput').value = def.context_tokens || 16384;

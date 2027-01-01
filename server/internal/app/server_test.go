@@ -459,6 +459,8 @@ func TestPublicProbesWithAuthentication(t *testing.T) {
 			}
 		} else if !strings.Contains(w.Body.String(), "vchat_active_turns") {
 			t.Fatal("missing metrics")
+		} else if !strings.Contains(w.Body.String(), `vchat_build_info{version="`+config.Version+`"} 1`) {
+			t.Fatal("missing server version metric")
 		}
 	}
 }

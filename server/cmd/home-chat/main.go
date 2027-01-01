@@ -27,6 +27,7 @@ func main() {
 		os.Exit(1)
 	}
 	slog.SetDefault(logger)
+	slog.Info("HomeChat starting", "version", config.Version)
 	authMgr, err := auth.NewManager(cfg, nil)
 	if err != nil {
 		slog.Error("cannot initialize authentication", "error", err)
@@ -55,7 +56,7 @@ func main() {
 		slog.Error("listen failed", "error", err)
 		os.Exit(1)
 	}
-	slog.Info("vchat listening", "version", config.Version, "address", listener.Addr(), "opus", cfg.OpusAvailable, "auth", cfg.AuthEnabled(), "log_level", cfg.LogLevel)
+	slog.Info("HomeChat listening", "address", listener.Addr(), "opus", cfg.OpusAvailable, "auth", cfg.AuthEnabled(), "log_level", cfg.LogLevel)
 	if err := serve(ctx, srv, listener, handler.ShutdownWebSockets, 10*time.Second); err != nil {
 		slog.Error("server failed", "error", err)
 		os.Exit(1)

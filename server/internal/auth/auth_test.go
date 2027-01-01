@@ -184,7 +184,7 @@ func TestWebOIDCCrossReplicaStatelessCookies(t *testing.T) {
 
 	// Start login on Replica A.
 	loginRec := httptest.NewRecorder()
-	replicaA.HandleLogin(loginRec, httptest.NewRequest(http.MethodGet, "http://vchat.test/auth/login", nil))
+	replicaA.HandleLogin(loginRec, httptest.NewRequest(http.MethodGet, "http://home-chat.test/auth/login", nil))
 	if loginRec.Code != http.StatusFound {
 		t.Fatalf("login status = %d, want 302", loginRec.Code)
 	}
@@ -199,7 +199,7 @@ func TestWebOIDCCrossReplicaStatelessCookies(t *testing.T) {
 	txCookies := loginRec.Result().Cookies()
 
 	// Complete callback on Replica B (different instance, shared SessionSecret).
-	cbReq := httptest.NewRequest(http.MethodGet, "http://vchat.test/auth/callback?code="+url.QueryEscape(loc.Query().Get("nonce"))+"&state="+url.QueryEscape(state), nil)
+	cbReq := httptest.NewRequest(http.MethodGet, "http://home-chat.test/auth/callback?code="+url.QueryEscape(loc.Query().Get("nonce"))+"&state="+url.QueryEscape(state), nil)
 	for _, c := range txCookies {
 		cbReq.AddCookie(c)
 	}
@@ -220,7 +220,7 @@ func TestWebOIDCCrossReplicaStatelessCookies(t *testing.T) {
 	}
 
 	// Authenticate API request back on Replica A using cookie issued by Replica B.
-	apiReq := httptest.NewRequest(http.MethodGet, "http://vchat.test/api/me", nil)
+	apiReq := httptest.NewRequest(http.MethodGet, "http://home-chat.test/api/me", nil)
 	apiReq.AddCookie(sessionCookie)
 	u, err := replicaA.AuthenticateRequest(apiReq)
 	if err != nil {

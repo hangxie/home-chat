@@ -5,13 +5,21 @@ import (
 	"encoding/hex"
 	"os"
 	"os/exec"
+	"runtime/debug"
 	"strconv"
 	"strings"
 )
 
-const (
-	Version = "0.2.0"
+var Version = buildVersion(debug.ReadBuildInfo())
 
+func buildVersion(info *debug.BuildInfo, ok bool) string {
+	if !ok || info.Main.Version == "" || info.Main.Version == "(devel)" {
+		return "devel"
+	}
+	return strings.TrimPrefix(info.Main.Version, "v")
+}
+
+const (
 	DefaultSystemPrompt = "You are a friendly voice assistant in a spoken conversation. " +
 		"Reply in the language the user speaks. " +
 		"Keep answers brief, one to three short sentences, unless asked for more detail. " +
@@ -34,7 +42,7 @@ const (
 	TTSSampleRate    = 24000
 )
 
-// Config holds all runtime settings for the standalone vchat server.
+// Config holds all runtime settings for the standalone HomeChat server.
 type Config struct {
 	LogLevel   string
 	ListenAddr string

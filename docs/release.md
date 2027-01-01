@@ -10,9 +10,11 @@ Before each candidate, merge the latest `origin/main` into the release branch wi
 
 ## Server container image
 
-For a server release, set `Version` in [config.go](../server/internal/config/config.go) to the approved `X.Y.Z` in the release PR. The [image workflow](../.github/workflows/server-image.yml) builds the Linux amd64 image and checks FFmpeg, health, metrics and the embedded web client on server PRs.
+Go derives the server version from the [server module](../server/go.mod) and Git history. The [root module](../go.mod) identifies the repository so Go recognizes `server/vX.Y.Z` tags independently of mobile tags. No server version constant needs updating. The [server release workflow](../.github/workflows/server-release.yml) builds both the source and prebuilt Linux amd64 images and checks FFmpeg, health, metrics and the embedded web client on server PRs.
 
-After the release PR merges and publication is approved, tag the tested commit on `main` as `server-vX.Y.Z` and push that tag. The workflow publishes the tested image as `ghcr.io/hangxie/home-chat/vchat:X.Y.Z` only when the version returned by `/health` matches the tag. Mobile tags do not publish server images.
+Before the first v2 or later major release, update the [module path and internal imports](https://go.dev/ref/mod#major-version-suffixes) for the new major version (for example, `github.com/hangxie/home-chat/server/v2`). Otherwise Go ignores the new major tag and the version check blocks publication.
+
+After the release PR merges and publication is approved, tag the tested commit on `main` as `server/vX.Y.Z` and push that tag. The workflow publishes the tested image as `ghcr.io/hangxie/home-chat:X.Y.Z` only when the version returned by `/health` matches the tag. The image packages the tested amd64 executable using the Dockerfile’s `prebuilt` stage. The workflow builds static Linux amd64 and arm64 executables on PRs and tags. It checks the embedded web client and health response on both architectures, using QEMU for arm64, and compares both versions with the image. After the image is pushed, a tag-only job verifies the checksums and creates the GitHub Release with `home-chat-linux-amd64`, `home-chat-linux-arm64`, and `SHA256SUMS`. It leaves the repository’s Latest designation unchanged. Mobile tags do not publish server assets.
 
 ## Build a mobile candidate, test it, then release
 

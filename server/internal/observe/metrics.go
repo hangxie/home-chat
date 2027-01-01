@@ -4,6 +4,8 @@ package observe
 import (
 	"net/http"
 
+	"github.com/hangxie/home-chat/server/internal/config"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -12,8 +14,12 @@ import (
 // A dedicated registry keeps the public scrape limited to these aggregates.
 // Labels are bounded server-defined values, never identifiers from clients.
 var (
-	registry    = prometheus.NewRegistry()
-	factory     = promauto.With(registry)
+	registry  = prometheus.NewRegistry()
+	factory   = promauto.With(registry)
+	buildInfo = factory.NewGauge(prometheus.GaugeOpts{
+		Name: "vchat_build_info", Help: "HomeChat server version.",
+		ConstLabels: prometheus.Labels{"version": config.Version},
+	})
 	Connections = factory.NewGauge(prometheus.GaugeOpts{
 		Name: "vchat_websocket_connections", Help: "Open WebSocket connections.",
 	})
@@ -43,6 +49,7 @@ var (
 )
 
 func Metrics() http.Handler {
+	buildInfo.Set(1)
 	for _, result := range []string{"completed", "failed", "canceled"} {
 		Turns.WithLabelValues(result)
 	}
