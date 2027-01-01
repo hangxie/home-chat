@@ -139,8 +139,15 @@ func TestRESTEndpointsAndNoBackendRelays(t *testing.T) {
 	srv := httptest.NewServer(New(cfg, authMgr, backend.NewClient(cfg)))
 	defer srv.Close()
 
+	// Embedded Web UI loads at /.
+	resp, err := http.Get(srv.URL + "/")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / failed: err=%v status=%v", err, resp)
+	}
+	_ = resp.Body.Close()
+
 	// /api/config returns public defaults.
-	resp, err := http.Get(srv.URL + "/api/config")
+	resp, err = http.Get(srv.URL + "/api/config")
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/config failed: err=%v", err)
 	}

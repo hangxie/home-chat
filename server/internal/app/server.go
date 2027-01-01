@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"io/fs"
 	"net/http"
 	"strings"
 
@@ -13,11 +14,12 @@ import (
 	"github.com/hangxie/home-chat/server/internal/observe"
 	"github.com/hangxie/home-chat/server/internal/turn"
 	"github.com/hangxie/home-chat/server/internal/ws"
+	"github.com/hangxie/home-chat/server/web"
 )
 
 const websocketPattern = "GET /api/ws"
 
-// Server wires HTTP routes, Zitadel auth middleware, and WS /api/ws.
+// Server wires HTTP routes, Zitadel auth middleware, embedded Web UI, and WS /api/ws.
 type Server struct {
 	cfg          config.Config
 	auth         *auth.Manager
@@ -68,6 +70,12 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/transcribe", s.auth.RequireAPI(http.HandlerFunc(s.handleTranscribe)))
 	s.mux.Handle("POST /api/compact", s.auth.RequireAPI(http.HandlerFunc(s.handleCompact)))
 	s.mux.Handle(websocketPattern, s.auth.RequireAPI(s.wsHandler))
+
+	// Embedded Web UI (protected by browser Zitadel login when OIDC is enabled).
+	webFS, _ := fs.Sub(web.Assets, ".")
+	fileServer := http.FileServer(http.FS(webFS))
+	s.mux.Handle("GET /assets/", s.auth.RequireWeb(http.StripPrefix("/assets/", fileServer)))
+	s.mux.Handle("GET /{$}", s.auth.RequireWeb(http.HandlerFunc(s.handleIndex)))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -226,6 +234,18 @@ func (s *Server) handleCompact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
+	data, err := web.Assets.ReadFile("index.html")
+	if err != nil {
+		http.Error(w, "web UI missing", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
