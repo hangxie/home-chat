@@ -3,7 +3,9 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:audio_session/audio_session.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:home_chat/audio/android_hands_free.dart';
 import 'package:home_chat/audio/audio_recorder_service.dart';
 import 'package:home_chat/audio/audio_session_manager.dart';
 import 'package:home_chat/audio/pcm_audio_player.dart';
@@ -27,6 +29,38 @@ class _InMemoryTokenStorage implements TokenStorage {
 
   @override
   Future<void> delete(String key) async => _map.remove(key);
+}
+
+class _FakeHandsFreeService implements HandsFreeService {
+  final events = StreamController<AudioInterruptionEvent>.broadcast(sync: true);
+  bool failStart = false;
+  int stops = 0;
+  int releases = 0;
+  Future<void> Function(bool)? call;
+
+  @override
+  Stream<AudioInterruptionEvent> get interruptions => events.stream;
+
+  @override
+  Future<bool> start(Future<void> Function(bool) onCall) async {
+    if (failStart) throw StateError('Service unavailable');
+    call = onCall;
+    return false;
+  }
+
+  @override
+  Future<void> stop() async {
+    stops++;
+    call = null;
+  }
+
+  @override
+  Future<void> releaseFocus() async {
+    releases++;
+  }
+
+  void navigation(bool begin) =>
+      events.add(AudioInterruptionEvent(begin, AudioInterruptionType.pause));
 }
 
 class _FakeAudioSession implements AudioSessionConfigurator {
@@ -103,6 +137,12 @@ class _FakePcmPlayer implements PcmPlayback {
   Completer<void>? playbackGate;
   final List<Uint8List> playedChunks = [];
   int stopCount = 0;
+  Completer<void>? stopGate;
+  final pauses = <bool>[];
+
+  @override
+  Future<void> setPaused(bool paused) async => pauses.add(paused);
+
   bool _playing = false;
 
   @override
@@ -129,6 +169,7 @@ class _FakePcmPlayer implements PcmPlayback {
   @override
   Future<void> stop() async {
     stopCount++;
+    await stopGate?.future;
     _playing = false;
   }
 
@@ -151,6 +192,7 @@ void main() {
   late _FakeAudioCapture capture;
   late _FakePcmPlayer player;
   late _FakeAudioSession session;
+  late _FakeHandsFreeService service;
   late _FakeWakeLock wakeLock;
   late ChatController controller;
 
@@ -311,6 +353,7 @@ void main() {
     capture = _FakeAudioCapture();
     player = _FakePcmPlayer();
     session = _FakeAudioSession();
+    service = _FakeHandsFreeService();
     wakeLock = _FakeWakeLock();
 
     controller = ChatController(
@@ -319,6 +362,7 @@ void main() {
       llmService: LlmService(transport),
       ttsService: TtsService(transport),
       audioSession: session,
+      handsFreeService: service,
       audioCapture: capture,
       pcmPlayer: player,
       wakeLock: wakeLock,
@@ -336,6 +380,8 @@ void main() {
 
   tearDown(() async {
     controller.dispose();
+    expect(service.events.hasListener, isFalse);
+    await service.events.close();
     transport.close(force: true);
     await server.close(force: true);
   });
@@ -485,6 +531,10 @@ void main() {
     expect(controller.isHandsFree, isFalse);
     expect(capture.stopCount, 1);
     expect(capture.holdingBluetooth, isTrue);
+    expect(service.releases, 0);
+    service.navigation(true);
+    service.navigation(false);
+    expect(player.pauses, [true, false]);
     player.playbackGate!.complete();
     await reply;
     expect(player.voiceRoutes, [true, true]);
@@ -531,10 +581,32 @@ void main() {
   });
 
   test(
+    'a call during send preserves the draft and keeps focus released',
+    () async {
+      await controller.toggleHandsFree();
+      final requests = session.requests.length;
+      player.stopGate = Completer<void>();
+      var accepted = false;
+      final send = controller.sendText(
+        'Draft',
+        onAccepted: () => accepted = true,
+      );
+      final call = service.call!(true);
+      player.stopGate!.complete();
+      await Future.wait([send, call]);
+      expect(accepted, isFalse);
+      expect(controller.isTurnActive, isFalse);
+      expect(session.requests, hasLength(requests));
+      expect(service.releases, 1);
+    },
+  );
+
+  test(
     'phone call releases the mic and resumes only if still enabled',
     () async {
       await controller.toggleHandsFree();
-      await controller.onCallChanged(true);
+      await service.call!(true);
+      expect(service.releases, 1);
       expect(capture.stopCount, 1);
       expect(controller.isHandsFree, isTrue);
       expect(controller.statusText, contains('paused'));
@@ -564,6 +636,135 @@ void main() {
       await controller.toggleHandsFree();
       await controller.sendText('Hello');
       expect(player.voiceRoutes, [true, true]);
+    },
+  );
+
+  test('default hands-free holds Bluetooth for playback then releases it before listening', () async {
+    capture.bluetooth = true;
+    await controller.toggleHandsFree();
+    expect(controller.settings.handsFreeBargeIn, isFalse);
+    player.playbackGate = Completer<void>();
+    final reply = controller.sendText('Hello');
+    await player.firstChunk.future.timeout(const Duration(seconds: 2));
+    expect(capture.stopCount, 1);
+    expect(capture.holdingBluetooth, isTrue);
+    expect(session.requests.last, (true, false));
+    player.playbackGate!.complete();
+    await reply;
+    expect(player.voiceRoutes, [true, true]);
+    expect(capture.holdingBluetooth, isFalse);
+    expect(capture.startCount, 2);
+  });
+
+  test(
+    'permanent focus loss cancels the producer and prevents later TTS packets',
+    () async {
+      capture.bluetooth = true;
+      await controller.toggleHandsFree();
+      player.playbackGate = Completer<void>();
+      final reply = controller.sendText('Hello');
+      await player.firstChunk.future.timeout(const Duration(seconds: 2));
+      final requests = session.requests.length;
+      service.events.add(
+        AudioInterruptionEvent(true, AudioInterruptionType.unknown),
+      );
+      await Future<void>.delayed(Duration.zero);
+      player.playbackGate!.complete();
+      await reply;
+      expect(controller.isTurnActive, isFalse);
+      expect(player.playedChunks, hasLength(1));
+      expect(player.isPlaying, isFalse);
+      expect(capture.holdingBluetooth, isFalse);
+      expect(capture.startCount, 2);
+      expect(session.requests, hasLength(requests));
+    },
+  );
+
+  test(
+    'releasing a quick press during interruption reopens hands-free',
+    () async {
+      capture.bluetooth = true;
+      await controller.toggleHandsFree();
+      player.playbackGate = Completer<void>();
+      final reply = controller.sendText('Hello');
+      await player.firstChunk.future.timeout(const Duration(seconds: 2));
+      player.stopGate = Completer<void>();
+      final press = controller.pressTalk();
+      await controller.releaseTalk();
+      player.stopGate!.complete();
+      await press;
+      player.playbackGate!.complete();
+      await reply;
+      expect(controller.isRecording, isFalse);
+      expect(controller.isHandsFree, isTrue);
+      expect(capture.startCount, 2);
+      expect(capture.holdingBluetooth, isFalse);
+      expect(controller.statusText, contains('listening'));
+    },
+  );
+
+  for (final ptt in [false, true]) {
+    test(
+      'navigation pauses and resumes ${ptt ? "push-to-talk" : "typed"} replies without hands-free',
+      () async {
+        player.playbackGate = Completer<void>();
+        if (ptt) {
+          capture.bluetooth = true;
+          await controller.pressTalk();
+          capture.emitPcm(Uint8List(12800));
+          await Future<void>.delayed(const Duration(milliseconds: 340));
+        }
+        final reply = ptt
+            ? controller.releaseTalk()
+            : controller.sendText('Hello');
+        await player.firstChunk.future.timeout(const Duration(seconds: 2));
+        service.navigation(true);
+        service.navigation(false);
+        expect(player.pauses, [true, false]);
+        player.playbackGate!.complete();
+        await reply;
+        expect(service.releases, 1);
+        expect(player.playedChunks, hasLength(2));
+      },
+    );
+  }
+
+  test(
+    'disabling hands-free during thinking retains focus until the last packet',
+    () async {
+      capture.bluetooth = true;
+      await controller.toggleHandsFree();
+      player.playbackGate = Completer<void>();
+      final accepted = Completer<void>();
+      final reply = controller.sendText('Hello', onAccepted: accepted.complete);
+      await accepted.future;
+      expect(player.isPlaying, isFalse);
+      await controller.toggleHandsFree();
+      expect(service.stops, 1);
+      expect(service.releases, 0);
+      await player.firstChunk.future.timeout(const Duration(seconds: 2));
+      service.navigation(true);
+      service.navigation(false);
+      expect(player.pauses, [true, false]);
+      player.playbackGate!.complete();
+      await reply;
+      expect(player.voiceRoutes, [true, true]);
+      expect(service.releases, 1);
+      expect(capture.holdingBluetooth, isFalse);
+    },
+  );
+
+  test(
+    'service start failure releases resources and leaves the mic off',
+    () async {
+      service.failStart = true;
+      await controller.toggleHandsFree();
+      expect(controller.isHandsFree, isFalse);
+      expect(controller.statusText, contains('Service unavailable'));
+      expect(service.stops, 1);
+      expect(service.releases, 1);
+      expect(capture.startCount, 0);
+      expect(wakeLock.enabled, isFalse);
     },
   );
 

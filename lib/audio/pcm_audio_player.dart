@@ -9,6 +9,7 @@ import '../core/constants.dart';
 /// Abstraction for gapless low-latency streaming 16-bit LE mono PCM playback.
 abstract class PcmPlayback {
   bool get isPlaying;
+  Future<void> setPaused(bool paused);
   Future<void> enqueue(
     Uint8List pcmBytes, {
     int sampleRate = AppConstants.ttsSampleRate,
@@ -107,6 +108,7 @@ class FlutterPcmAudioPlayer implements PcmPlayback {
   Completer<void>? _resume;
   DateTime? _pausedAt;
 
+  @override
   Future<void> setPaused(bool paused) async {
     if (!_initialized || paused == (_resume != null)) return;
     if (paused) {

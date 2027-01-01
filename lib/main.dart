@@ -1,3 +1,4 @@
+import 'package:audio_session/audio_session.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:flutter/foundation.dart'
@@ -30,7 +31,7 @@ Future<void> main() async {
     audioCapture: RecordAudioCapture(),
     pcmPlayer: player,
     handsFreeService: defaultTargetPlatform == TargetPlatform.android
-        ? AndroidHandsFree(player)
+        ? AndroidHandsFree(await AudioSession.instance)
         : null,
   );
   await controller.initialize();

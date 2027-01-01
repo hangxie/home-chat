@@ -73,10 +73,14 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _submitText() async {
-    final text = _textController.text.trim();
-    if (text.isEmpty) return;
-    _textController.clear();
-    await _controller.sendText(text);
+    final draft = _textController.text;
+    if (_controller.isCallActive || draft.trim().isEmpty) return;
+    await _controller.sendText(
+      draft,
+      onAccepted: () {
+        if (mounted && _textController.text == draft) _textController.clear();
+      },
+    );
   }
 
   Future<void> _openSettings() async {
@@ -657,7 +661,9 @@ class _BottomControlDock extends StatelessWidget {
                       key: const Key('chat_text_input'),
                       controller: textController,
                       textInputAction: TextInputAction.send,
-                      onSubmitted: (_) => onSubmitText(),
+                      onSubmitted: controller.isCallActive
+                          ? null
+                          : (_) => onSubmitText(),
                       decoration: InputDecoration(
                         hintText: l10n.typeMessageHint,
                         isDense: true,
@@ -674,7 +680,7 @@ class _BottomControlDock extends StatelessWidget {
                   const SizedBox(width: 8),
                   FilledButton(
                     key: const Key('send_text_button'),
-                    onPressed: onSubmitText,
+                    onPressed: controller.isCallActive ? null : onSubmitText,
                     child: Text(l10n.send),
                   ),
                 ],
