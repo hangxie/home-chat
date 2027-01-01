@@ -13,6 +13,17 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: make server-check
+
   check:
     runs-on: ubuntu-latest
     steps:
@@ -23,7 +34,7 @@ jobs:
           channel: stable
           cache: true
       - run: make deps
-      - run: make check
+      - run: make client-check
 
   build-android:
     runs-on: ubuntu-latest

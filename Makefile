@@ -1,5 +1,6 @@
 FLUTTER ?= flutter
 DART ?= dart
+GO ?= go
 ENV_FILE ?= .env.local
 
 # Auto-detect Homebrew Android SDK when ANDROID_HOME is not set in the shell.
@@ -21,7 +22,8 @@ define run_with_defines
 	$(1) --dart-define-from-file="$$defs"
 endef
 
-.PHONY: help deps format format-check analyze test check \
+.PHONY: help deps format format-check analyze test check client-check web-test \
+        server-run server-build server-test server-check \
         run-ios run-android build-ios-sim build-ios build-apk build-aab clean _run
 
 help: ## Show available targets
@@ -30,19 +32,52 @@ help: ## Show available targets
 deps: ## Fetch Flutter dependencies
 	$(FLUTTER) pub get
 
-format: ## Format Dart sources in place
+format: ## Format Dart and Go sources in place
 	$(DART) format lib test
+	cd server && gofmt -w .
 
-format-check: ## Verify Dart formatting without modifying files
+format-check: ## Verify Dart and Go formatting without modifying files
 	$(DART) format --output=none --set-exit-if-changed lib test
+	@unformatted="$$(cd server && gofmt -l .)"; \
+	if [ -n "$$unformatted" ]; then echo "Unformatted Go files:"; echo "$$unformatted"; exit 1; fi
 
-analyze: ## Run static analysis
+analyze: ## Run Flutter static analysis and Go vet
 	$(FLUTTER) analyze
+	cd server && $(GO) vet ./...
 
-test: ## Run unit, integration, and widget tests
+test: ## Run Flutter and Go unit/integration tests
+	$(FLUTTER) test
+	cd server && $(GO) test -race ./...
+
+web-test: ## Run web client regression tests
+	node --test server/web/*.test.cjs
+
+client-check: ## Check Flutter formatting, analysis and tests
+	$(DART) format --output=none --set-exit-if-changed lib test
+	$(FLUTTER) analyze
 	$(FLUTTER) test
 
-check: format-check analyze test ## Run formatting check, static analysis, and tests
+check: client-check server-check ## Run all client and server checks
+
+server-run: SHELL := /bin/bash
+server-run: ## Run the Go server and save a copy of terminal output under build/
+	@set -eo pipefail; \
+	mkdir -p build; \
+	log="build/server-$$(date +%Y%m%d-%H%M%S)-$$$$.log"; \
+	(umask 077; set -C; : > "$$log"); \
+	echo "Server log: $$log"; \
+	(cd server && $(GO) run ./cmd/vchat) 2>&1 | tee -i -a "$$log"
+
+server-build: ## Build the pure-Go vchat server binary (CGO_ENABLED=0)
+	cd server && CGO_ENABLED=0 $(GO) build -trimpath -o ../build/vchat ./cmd/vchat
+
+server-test: ## Run Go server tests with race detector
+	cd server && $(GO) test -race -v ./...
+
+server-check: web-test ## Verify Go formatting, vet, tests, and build
+	@unformatted="$$(cd server && gofmt -l .)"; \
+	if [ -n "$$unformatted" ]; then echo "Unformatted Go files:"; echo "$$unformatted"; exit 1; fi
+	cd server && $(GO) vet ./... && $(GO) test -race ./... && CGO_ENABLED=0 $(GO) build -o /dev/null ./cmd/vchat
 
 run-ios: ## Run on connected iOS device or simulator (optional DEVICE=<id>)
 	@dev="$(DEVICE)"; \
@@ -83,3 +118,4 @@ build-aab: ## Build release Android App Bundle
 
 clean: ## Remove build artifacts
 	$(FLUTTER) clean
+	rm -f build/vchat

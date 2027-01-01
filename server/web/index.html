@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>HomeChat</title>
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1 data-i18n="appTitle">HomeChat</h1>
+      <span id="connDot" class="dot dot-offline" title="Disconnected"></span>
+      <span id="voiceBadge" class="badge">—</span>
+    </div>
+    <div class="actions">
+      <button id="handsFreeBtn" class="btn btn-secondary" type="button" data-i18n="handsFreeOff">Hands-free: off</button>
+      <button id="newConvBtn" class="btn btn-secondary" type="button" data-i18n="newConversation">New</button>
+      <button id="settingsToggleBtn" class="btn btn-secondary" type="button" data-i18n="settings">Settings</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="chat-pane">
+      <div id="log" class="log" aria-live="polite">
+        <div id="emptyHint" class="empty-hint">
+          <p class="empty-title" data-i18n="emptyTitle">Hold to talk, enable Hands-free, or type below</p>
+          <p id="emptySub" class="empty-sub"></p>
+        </div>
+      </div>
+
+      <footer class="dock">
+        <div class="talk-row">
+          <button id="talkBtn" class="btn btn-talk" type="button" data-i18n="holdToTalk">Hold to talk</button>
+          <button id="stopBtn" class="btn btn-stop hidden" type="button" data-i18n="stop">Stop</button>
+        </div>
+        <div class="meter-track"><div id="meterFill" class="meter-fill"></div></div>
+        <form id="textForm" class="text-row">
+          <input id="textInput" type="text" autocomplete="off" data-i18n-placeholder="typeHint" placeholder="Or type a message" />
+          <button class="btn btn-primary" type="submit" data-i18n="send">Send</button>
+        </form>
+        <div id="sessionPrompt" hidden role="alert">
+          <span data-i18n="expired">Session expired. Sign in again in a new tab, then resume here.</span>
+          <a href="/auth/login?next=/" target="_blank" rel="noopener" data-i18n="signIn">Sign in</a>
+          <button id="resumeBtn" class="btn btn-secondary btn-sm" type="button" data-i18n="resume">Resume</button>
+        </div>
+        <div class="status-row">
+          <span id="statusText" class="status-text"></span>
+          <span id="compactBadge" class="compact-badge hidden" data-i18n="compacting">Compacting…</span>
+        </div>
+      </footer>
+    </section>
+
+    <aside id="settingsDrawer" class="settings hidden" aria-label="Settings">
+      <div class="settings-header">
+        <h2 data-i18n="settings">Settings</h2>
+        <button id="settingsCloseBtn" class="btn btn-secondary btn-sm" type="button">✕</button>
+      </div>
+
+      <div class="settings-body">
+        <!-- Basic Settings -->
+        <section class="settings-group">
+          <h3 data-i18n="basicSettings">Basic</h3>
+
+          <div id="accountRow" class="account-row hidden">
+            <div>
+              <div id="accountName" class="account-name"></div>
+              <div id="accountEmail" class="account-email"></div>
+            </div>
+            <a id="logoutLink" class="btn btn-secondary btn-sm" href="/auth/logout" data-i18n="signOut">Sign out</a>
+          </div>
+
+          <label class="field">
+            <span data-i18n="voice">Voice</span>
+            <div class="inline-row">
+              <select id="voiceSelect"></select>
+              <button id="refreshVoicesBtn" class="btn btn-secondary btn-sm" type="button" title="Refresh">↻</button>
+            </div>
+          </label>
+
+          <label class="field">
+            <span data-i18n="audioCodec">Audio codec</span>
+            <select id="codecSelect">
+              <option value="auto" data-i18n="codecAuto">Auto (Opus)</option>
+              <option value="opus">Opus</option>
+              <option value="pcm">PCM</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span><span data-i18n="silencePause">Silence pause</span>: <strong id="hangoverVal">0.8 s</strong></span>
+            <input id="hangoverRange" type="range" min="0.5" max="4.0" step="0.1" value="0.8" />
+          </label>
+
+          <label class="field">
+            <span data-i18n="uiLanguage">UI Language</span>
+            <select id="uiLangSelect">
+              <option value="en">English</option>
+              <option value="zh">中文</option>
+            </select>
+          </label>
+        </section>
+
+        <!-- Advanced Settings -->
+        <details id="advancedDetails" class="advanced-section">
+          <summary data-i18n="advancedSettings">Advanced settings</summary>
+          <div class="advanced-body">
+            <label class="field">
+              <span data-i18n="llmModel">LLM Model</span>
+              <div class="inline-row">
+                <select id="modelSelect"></select>
+                <button id="refreshModelsBtn" class="btn btn-secondary btn-sm" type="button" title="Refresh">↻</button>
+              </div>
+            </label>
+
+            <label class="field">
+              <span data-i18n="systemPrompt">System prompt</span>
+              <textarea id="systemPromptInput" rows="3" data-i18n-placeholder="systemPromptHint" placeholder="Leave blank for server default"></textarea>
+            </label>
+
+            <div class="field-grid">
+              <label class="field">
+                <span data-i18n="maxTokens">Max tokens</span>
+                <input id="maxTokensInput" type="number" min="16" max="32768" step="1" />
+              </label>
+              <label class="field">
+                <span data-i18n="contextTokens">Compaction tokens</span>
+                <input id="contextTokensInput" type="number" min="512" max="1048576" step="1" />
+              </label>
+            </div>
+
+            <label class="field">
+              <span data-i18n="voiceMode">Voice mode</span>
+              <select id="voiceModeSelect">
+                <option value="server" data-i18n="serverVoice">Server voice</option>
+                <option value="reference" data-i18n="voiceReference">Voice reference (cloning)</option>
+              </select>
+            </label>
+
+            <div id="refVoiceBox" class="sub-card hidden">
+              <div class="inline-row">
+                <input id="refFileInput" type="file" accept="audio/*" />
+                <button id="transcribeRefBtn" class="btn btn-secondary btn-sm" type="button" data-i18n="transcribeRef">Transcribe</button>
+              </div>
+              <div id="refFileStatus" class="hint-text"></div>
+              <label class="field">
+                <span data-i18n="refText">Reference transcript (ref_text)</span>
+                <textarea id="refTextInput" rows="2"></textarea>
+              </label>
+              <label class="checkbox-row">
+                <input id="xVectorOnlyInput" type="checkbox" />
+                <span>x_vector_only_mode</span>
+              </label>
+            </div>
+
+            <label class="field">
+              <span>task_type</span>
+              <select id="ttsTaskTypeSelect">
+                <option value="Base">Base</option>
+                <option value="CustomVoice">CustomVoice</option>
+                <option value="VoiceDesign">VoiceDesign</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span><span data-i18n="speed">Speed</span>: <strong id="speedVal">1.00×</strong></span>
+              <input id="speedRange" type="range" min="0.25" max="2.0" step="0.05" value="1.0" />
+            </label>
+
+            <label class="field">
+              <span data-i18n="voiceInstructions">Voice instructions (optional)</span>
+              <input id="ttsInstructionsInput" type="text" />
+            </label>
+
+            <label class="field">
+              <span data-i18n="seed">Seed (optional integer)</span>
+              <input id="ttsSeedInput" type="number" step="1" />
+            </label>
+
+            <div id="summaryPreviewBox" class="sub-card hidden">
+              <div class="hint-text" data-i18n="currentSummary">Current conversation summary</div>
+              <p id="summaryPreviewText" class="summary-text"></p>
+            </div>
+          </div>
+        </details>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/assets/audio_stream.js"></script>
+  <script src="/assets/app.js"></script>
+</body>
+</html>
