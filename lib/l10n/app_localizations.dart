@@ -50,6 +50,7 @@ class AppLocalizations {
 
   String get listeningHandsFree =>
       isZh ? '正在聆听（免提）…' : 'Listening (hands-free)…';
+  String get connectingMic => isZh ? '正在连接麦克风…' : 'Connecting mic…';
   String get releaseToSend => isZh ? '松开发送' : 'Release to send';
   String get speakingMicPaused =>
       isZh ? '正在播报（麦克风已暂停，按住可打断）' : 'Speaking (mic paused — hold to interrupt)';

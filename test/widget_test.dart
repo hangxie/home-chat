@@ -37,6 +37,7 @@ class _NoopSession implements AudioSessionConfigurator {
 }
 
 class _NoopCapture implements AudioCapture {
+  final permission = Completer<bool>();
   @override
   bool get usesCommunicationRoute => false;
 
@@ -46,7 +47,7 @@ class _NoopCapture implements AudioCapture {
   Future<void> dispose() => stop();
 
   @override
-  Future<bool> hasPermission() async => true;
+  Future<bool> hasPermission() => permission.future;
 
   @override
   Future<Stream<Uint8List>> startPcmStream({
@@ -112,13 +113,14 @@ void main() {
         tokenStorage: _MemTokens(),
       );
       final transport = HttpTransport();
+      final capture = _NoopCapture();
       final controller = ChatController(
         settingsStore: store,
         sttService: SttService(transport),
         llmService: LlmService(transport),
         ttsService: TtsService(transport),
         audioSession: _NoopSession(),
-        audioCapture: _NoopCapture(),
+        audioCapture: capture,
         pcmPlayer: _NoopPlayer(),
         wakeLock: _NoopWakeLock(),
       );
@@ -131,9 +133,23 @@ void main() {
       expect(find.byKey(const Key('handsfree_button')), findsOneWidget);
       expect(find.byKey(const Key('chat_text_input')), findsOneWidget);
 
+      final press = await tester.startGesture(
+        tester.getCenter(find.byKey(const Key('hold_to_talk_button'))),
+      );
+      await tester.pump();
+      expect(find.text('Connecting mic…'), findsOneWidget);
+      capture.permission.complete(true);
+      await tester.pumpAndSettle();
+      expect(find.text('Release to send'), findsOneWidget);
+      await press.up();
+      await tester.pumpAndSettle();
+      expect(controller.isTalkPressed, isFalse);
+      expect(controller.isRecording, isFalse);
+
       // Toggle hands-free on and verify status text updates.
       await tester.tap(find.byKey(const Key('handsfree_button')));
-      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(controller.isHandsFree, isTrue, reason: controller.statusText);
       expect(find.text('Hands-free: listening for speech'), findsOneWidget);
 
       // Open Settings screen.

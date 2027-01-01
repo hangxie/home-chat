@@ -495,11 +495,14 @@ void main() {
   test('pressTalk does not stick recording when pointer cancels during permission dialog', () async {
     capture.permissionGate = Completer<bool>();
     final pressFuture = controller.pressTalk();
+    expect(controller.isConnectingMic, isTrue);
+    expect(controller.isRecording, isFalse);
 
     // Simulate Android permission dialog triggering onPointerCancel -> releaseTalk().
     await Future<void>.delayed(const Duration(milliseconds: 10));
     await controller.releaseTalk();
 
+    expect(controller.isConnectingMic, isFalse);
     // User grants permission in the OS dialog.
     capture.permissionGate!.complete(true);
     await pressFuture;

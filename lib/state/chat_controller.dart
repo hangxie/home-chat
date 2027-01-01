@@ -145,6 +145,9 @@ class ChatController extends ChangeNotifier {
   bool get isCompacting => _compacting;
 
   bool get isHandsFree => _isHandsFree;
+  bool get isConnectingMic =>
+      _talkPressed && _startingManualRecording && !_isManualRecording;
+  bool get isTalkPressed => _talkPressed;
   bool get waitingForReply =>
       _isHandsFree && !_micActive && _activeTurn != null;
   bool get isRecording => _isManualRecording || _isAutoRecording;
@@ -282,6 +285,7 @@ class ChatController extends ChangeNotifier {
     _talkPressed = true;
     if (_isManualRecording || _startingManualRecording) return;
     _startingManualRecording = true;
+    notifyListeners();
     try {
       await interrupt();
       if (!_talkPressed) return;
@@ -307,13 +311,17 @@ class ChatController extends ChangeNotifier {
       _setStatus('Listening…');
     } finally {
       _startingManualRecording = false;
+      notifyListeners();
     }
   }
 
   /// Finish push-to-talk capture and send the recorded WAV clip to STT.
   Future<void> releaseTalk() async {
     _talkPressed = false;
-    if (!_isManualRecording) return;
+    if (!_isManualRecording) {
+      notifyListeners();
+      return;
+    }
     final id = _utteranceId;
     final startedAt = _utteranceStartedAt;
     final chunks = List<Uint8List>.of(_utteranceChunks);
