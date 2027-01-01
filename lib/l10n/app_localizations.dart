@@ -50,6 +50,7 @@ class AppLocalizations {
 
   String get listeningHandsFree =>
       isZh ? '正在聆听（免提）…' : 'Listening (hands-free)…';
+  String get connectingMic => isZh ? '正在连接麦克风…' : 'Connecting mic…';
   String get releaseToSend => isZh ? '松开发送' : 'Release to send';
   String get speakingMicPaused =>
       isZh ? '正在播报（麦克风已暂停，按住可打断）' : 'Speaking (mic paused — hold to interrupt)';
@@ -71,6 +72,7 @@ class AppLocalizations {
     if (!isZh || raw.isEmpty) return raw;
     if (raw == 'Listening…') return '正在聆听…';
     if (raw == 'Thinking…') return '正在思考…';
+    if (raw == 'Hands-free paused for phone call') return '通话期间免提已暂停';
     if (raw == 'Hands-free: listening for speech') return '免提：正在等待说话';
     if (raw == 'Too short; hold while speaking.') return '时间太短，请按住按钮说话。';
     if (raw == 'Microphone ready — hold to talk.') return '麦克风已就绪，请按住说话。';

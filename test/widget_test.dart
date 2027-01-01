@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:audio_session/audio_session.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:home_chat/audio/android_hands_free.dart';
 import 'package:home_chat/audio/audio_recorder_service.dart';
 import 'package:home_chat/audio/audio_session_manager.dart';
 import 'package:home_chat/audio/pcm_audio_player.dart';
@@ -30,20 +32,28 @@ class _MemTokens implements TokenStorage {
 
 class _NoopSession implements AudioSessionConfigurator {
   @override
-  Future<void> ensureConfigured({bool voiceCommunication = false}) async {}
+  Future<void> ensureConfigured({
+    bool voiceCommunication = false,
+    bool renewFocus = false,
+  }) async {}
 }
 
 class _NoopCapture implements AudioCapture {
+  final permission = Completer<bool>();
+  @override
+  bool get usesCommunicationRoute => false;
+
   StreamController<Uint8List>? _controller;
 
   @override
   Future<void> dispose() => stop();
 
   @override
-  Future<bool> hasPermission() async => true;
+  Future<bool> hasPermission() => permission.future;
 
   @override
   Future<Stream<Uint8List>> startPcmStream({
+    bool handsFree = false,
     int sampleRate = 16000,
     bool voiceCommunication = false,
   }) async {
@@ -52,13 +62,26 @@ class _NoopCapture implements AudioCapture {
   }
 
   @override
-  Future<void> stop() async {
+  bool holdingBluetooth = false;
+  bool bluetooth = false;
+
+  @override
+  Future<void> releaseBluetooth() async {
+    holdingBluetooth = false;
+  }
+
+  @override
+  Future<void> stop({bool keepBluetooth = false}) async {
+    holdingBluetooth = bluetooth && keepBluetooth;
     await _controller?.close();
     _controller = null;
   }
 }
 
 class _NoopPlayer implements PcmPlayback {
+  @override
+  Future<void> setPaused(bool paused) async {}
+
   @override
   bool get isPlaying => false;
 
@@ -84,39 +107,94 @@ class _NoopWakeLock implements WakeLockService {
   Future<void> setEnabled(bool enabled) async {}
 }
 
+class _InCallService extends Fake implements HandsFreeService {
+  @override
+  Stream<AudioInterruptionEvent> get interruptions => const Stream.empty();
+  @override
+  Future<bool> start(Future<void> Function(bool) onCall) async => true;
+  @override
+  Future<void> stop() async {}
+  @override
+  Future<void> releaseFocus() async {}
+}
+
 void main() {
+  late HttpTransport transport;
+  late ChatController controller;
+  late _NoopCapture capture;
+  Future<void> mount(WidgetTester tester, {HandsFreeService? service}) async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final store = SettingsStore(preferences: prefs, tokenStorage: _MemTokens());
+    transport = HttpTransport();
+    capture = _NoopCapture();
+    controller = ChatController(
+      handsFreeService: service,
+      settingsStore: store,
+      sttService: SttService(transport),
+      llmService: LlmService(transport),
+      ttsService: TtsService(transport),
+      audioSession: _NoopSession(),
+      audioCapture: capture,
+      pcmPlayer: _NoopPlayer(),
+      wakeLock: _NoopWakeLock(),
+    );
+
+    await tester.pumpWidget(HomeChatApp(controller: controller));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets(
+    'a phone call blocks keyboard and button sends without clearing the draft',
+    (tester) async {
+      await mount(tester, service: _InCallService());
+      capture.permission.complete(true);
+      await tester.tap(find.byKey(const Key('handsfree_button')));
+      await tester.pumpAndSettle();
+      expect(controller.isCallActive, isTrue);
+      final input = find.byKey(const Key('chat_text_input'));
+      await tester.enterText(input, 'Keep this draft');
+      await tester.testTextInput.receiveAction(TextInputAction.send);
+      await tester.tap(find.byKey(const Key('send_text_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('Keep this draft'), findsOneWidget);
+      expect(controller.log, isEmpty);
+      await tester.tap(find.byKey(const Key('handsfree_button')));
+      await tester.pumpAndSettle();
+      expect(controller.isCallActive, isFalse);
+      expect(find.text('Keep this draft'), findsOneWidget);
+      controller.dispose();
+      transport.close(force: true);
+    },
+  );
+
   testWidgets(
     'HomeChat renders chat controls and opens Settings with voice reference options',
     (tester) async {
-      SharedPreferences.setMockInitialValues({});
-      final prefs = await SharedPreferences.getInstance();
-      final store = SettingsStore(
-        preferences: prefs,
-        tokenStorage: _MemTokens(),
-      );
-      final transport = HttpTransport();
-      final controller = ChatController(
-        settingsStore: store,
-        sttService: SttService(transport),
-        llmService: LlmService(transport),
-        ttsService: TtsService(transport),
-        audioSession: _NoopSession(),
-        audioCapture: _NoopCapture(),
-        pcmPlayer: _NoopPlayer(),
-        wakeLock: _NoopWakeLock(),
-      );
-
-      await tester.pumpWidget(HomeChatApp(controller: controller));
-      await tester.pumpAndSettle();
+      await mount(tester);
 
       expect(find.text('HomeChat'), findsOneWidget);
       expect(find.byKey(const Key('hold_to_talk_button')), findsOneWidget);
       expect(find.byKey(const Key('handsfree_button')), findsOneWidget);
       expect(find.byKey(const Key('chat_text_input')), findsOneWidget);
 
+      final press = await tester.startGesture(
+        tester.getCenter(find.byKey(const Key('hold_to_talk_button'))),
+      );
+      await tester.pump();
+      expect(find.text('Connecting mic…'), findsOneWidget);
+      capture.permission.complete(true);
+      await tester.pumpAndSettle();
+      expect(find.text('Release to send'), findsOneWidget);
+      await press.up();
+      await tester.pumpAndSettle();
+      expect(controller.isTalkPressed, isFalse);
+      expect(controller.isRecording, isFalse);
+
       // Toggle hands-free on and verify status text updates.
       await tester.tap(find.byKey(const Key('handsfree_button')));
-      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(controller.isHandsFree, isTrue, reason: controller.statusText);
       expect(find.text('Hands-free: listening for speech'), findsOneWidget);
 
       // Open Settings screen.

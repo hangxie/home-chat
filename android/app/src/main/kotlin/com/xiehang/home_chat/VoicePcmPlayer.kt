@@ -2,7 +2,10 @@ package com.xiehang.home_chat
 
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioRouting
 import android.media.AudioTrack
+import android.os.Build
+import android.util.Log
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
@@ -26,6 +29,7 @@ class VoicePcmPlayer(messenger: BinaryMessenger) : MethodChannel.MethodCallHandl
 
     @Volatile
     private var running = false
+    @Volatile private var paused = false
     private var playbackThread: Thread? = null
     private var audioTrack: AudioTrack? = null
     private var totalFeeds: Long = 0
@@ -65,6 +69,11 @@ class VoicePcmPlayer(messenger: BinaryMessenger) : MethodChannel.MethodCallHandl
                         }
                     }
                     result.success(true)
+                }
+                "pause" -> {
+                    paused = call.arguments == true
+                    if (paused) audioTrack?.pause() else audioTrack?.play()
+                    result.success(null)
                 }
                 "release" -> {
                     release()
@@ -128,7 +137,15 @@ class VoicePcmPlayer(messenger: BinaryMessenger) : MethodChannel.MethodCallHandl
             lastZeroFeed = -1
         }
 
+        if (Build.VERSION.SDK_INT >= 24) {
+            // Record only route types, never device names, addresses or speech.
+            track.addOnRoutingChangedListener(AudioRouting.OnRoutingChangedListener { output ->
+                Log.i("HomeChatAudio", "TTS usage=${attributes.usage} output=${output.routedDevice?.type}")
+            }, mainHandler)
+        }
         audioTrack = track
+        paused = false
+        track.play()
         running = true
         playbackThread = Thread({ playbackLoop(track) }, "HomeChatPcmPlayback").apply {
             priority = Thread.MAX_PRIORITY
@@ -138,8 +155,6 @@ class VoicePcmPlayer(messenger: BinaryMessenger) : MethodChannel.MethodCallHandl
 
     private fun playbackLoop(track: AudioTrack) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-        track.play()
-
         while (running) {
             val chunk = try {
                 samples.take()
@@ -148,7 +163,21 @@ class VoicePcmPlayer(messenger: BinaryMessenger) : MethodChannel.MethodCallHandl
             }
             if (!running) break
 
-            track.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING)
+            // pause() can interrupt a blocking write after a partial transfer.
+            var offset = 0
+            while (running && offset < chunk.size) {
+                if (paused) {
+                    try {
+                        Thread.sleep(20)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    continue
+                }
+                val count = track.write(chunk, offset, chunk.size - offset, AudioTrack.WRITE_BLOCKING)
+                if (count < 0) break
+                offset += count
+            }
 
             var notifyDrained = false
             synchronized(samples) {
@@ -177,6 +206,7 @@ class VoicePcmPlayer(messenger: BinaryMessenger) : MethodChannel.MethodCallHandl
 
     fun release() {
         running = false
+        audioTrack?.pause()
         val thread = playbackThread
         playbackThread = null
         synchronized(samples) {

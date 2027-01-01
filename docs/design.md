@@ -216,24 +216,46 @@ own base URL (including `/v1`), model name, and optional Bearer token.
   - Preroll: `0.3 s` circular PCM ring buffer (9,600 bytes) prepended when speech triggers.
   - Discards utterances with `< 0.3 s` voiced audio; caps max utterance at `30 s`.
 
-### Half-duplex default vs. full-duplex voice barge-in
-- **iOS audio session (both modes)**: `NativeAudioSessionConfigurator.ensureConfigured`
-  (`lib/audio/audio_session_manager.dart`) unconditionally configures `AVAudioSession` with
-  `.playAndRecord` + `.voiceChat` + `.defaultToSpeaker | .allowBluetooth | .allowBluetoothA2dp`
-  (matching `IosRecordConfig` in `lib/audio/audio_recorder_service.dart`).
-- **Default (`handsFreeBargeIn = false`)**:
-  - When an utterance ends and a turn starts, Hands-free pauses the microphone stream until TTS
-    playback finishes, waits `250 ms` for room reverberation to decay, and resumes listening.
-  - On Android, uses `AudioSource.mic` + `MODE_NORMAL` + `AudioAttributes.USAGE_MEDIA` for full
-    speaker volume and clean voice capture without VoIP noise-gating.
-  - Manual **Stop** or **Hold to talk** still interrupts immediately at any moment.
-- **Full-duplex (`handsFreeBargeIn = true`, opt-in in Settings)**:
-  - Keeps the mic open during playback so you can interrupt by voice (best on physical phones with
-    hardware AEC or with headphones).
-  - On Android, switches both mic and `AudioTrack` onto the VoIP call path
-    (`AudioSource.voiceCommunication`, `MODE_IN_COMMUNICATION`, `speakerphone = true`,
-    `AudioAttributes.USAGE_VOICE_COMMUNICATION` + `CONTENT_TYPE_SPEECH`) so Android's hardware AEC
-    cancels TTS output.
+### Hands-free capture and playback
+
+With the default half-duplex setting, HomeChat stops recording during a turn,
+waits 250 ms after the reply to avoid room echo, then resumes listening.
+With voice barge-in enabled, it keeps recording during playback and requests
+echo cancellation and noise suppression. **Stop** and **Hold to talk** can
+interrupt a reply in either mode. A quick tap that interrupts a reply without
+starting a recording returns hands-free to listening.
+
+On Android, [the recorder](../lib/audio/audio_recorder_service.dart) selects
+the route based on the devices Android exposes.
+
+- A Bluetooth headset or car with a voice route uses `VOICE_COMMUNICATION`,
+  `MODE_IN_COMMUNICATION` and `USAGE_VOICE_COMMUNICATION`. HomeChat prefers
+  LE Audio over classic SCO and leaves speakerphone off. In half-duplex and
+  push-to-talk, stopping capture keeps the Bluetooth route for the reply.
+  This avoids switching to a projected media output that can be silent on
+  Android Auto. Completion or interruption releases the held route.
+- With only the phone connected, half-duplex uses `MIC`, `MODE_NORMAL` and
+  `USAGE_MEDIA`. Full-duplex uses the voice communication path and enables
+  speakerphone. Wired headsets keep their own output.
+- Media-only devices without a headset mic use media playback and the
+  available microphone. Standalone media replies renew audio focus when
+  the first speech packet arrives.
+
+The [controller](../lib/state/chat_controller.dart) listens for Android audio
+focus changes across hands-free, push-to-talk and typed replies. Temporary
+loss pauses ongoing speech until focus returns. Permanent loss cancels the
+turn so later speech packets cannot restart playback. Turning off hands-free
+stops capture immediately and preserves the current reply's route and focus
+until it ends. Turning it on during a reply defers capture until playback ends.
+
+The Android foreground service keeps hands-free available across app switches.
+It requests notification and phone status permissions. A detected phone call
+interrupts speech and releases the microphone. Typed drafts stay in the input
+field while sending is disabled. When the call ends, the controller waits
+600 ms for the car route to settle before resuming if hands-free is still on.
+
+On iOS, both modes use `AVAudioSession` with `.playAndRecord`, `.voiceChat`,
+`.defaultToSpeaker`, `.allowBluetooth` and `.allowBluetoothA2dp`.
 
 ---
 

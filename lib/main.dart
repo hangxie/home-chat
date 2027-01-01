@@ -1,5 +1,10 @@
+import 'package:audio_session/audio_session.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, TargetPlatform;
+
+import 'audio/android_hands_free.dart';
 import 'audio/audio_recorder_service.dart';
 import 'audio/audio_session_manager.dart';
 import 'audio/pcm_audio_player.dart';
@@ -16,6 +21,7 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final settingsStore = await SettingsStore.create();
   final transport = HttpTransport();
+  final player = FlutterPcmAudioPlayer();
   final controller = ChatController(
     settingsStore: settingsStore,
     sttService: SttService(transport),
@@ -23,7 +29,10 @@ Future<void> main() async {
     ttsService: TtsService(transport),
     audioSession: NativeAudioSessionConfigurator(),
     audioCapture: RecordAudioCapture(),
-    pcmPlayer: FlutterPcmAudioPlayer(),
+    pcmPlayer: player,
+    handsFreeService: defaultTargetPlatform == TargetPlatform.android
+        ? AndroidHandsFree(await AudioSession.instance)
+        : null,
   );
   await controller.initialize();
   runApp(HomeChatApp(controller: controller));

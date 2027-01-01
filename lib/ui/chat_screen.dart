@@ -73,10 +73,14 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _submitText() async {
-    final text = _textController.text.trim();
-    if (text.isEmpty) return;
-    _textController.clear();
-    await _controller.sendText(text);
+    final draft = _textController.text;
+    if (_controller.isCallActive || draft.trim().isEmpty) return;
+    await _controller.sendText(
+      draft,
+      onAccepted: () {
+        if (mounted && _textController.text == draft) _textController.clear();
+      },
+    );
   }
 
   Future<void> _openSettings() async {
@@ -301,7 +305,9 @@ class _ChatScreenState extends State<ChatScreen> {
                 padding: const EdgeInsets.symmetric(vertical: 8),
                 child: TextButton.icon(
                   key: const Key('handsfree_button'),
-                  onPressed: _controller.toggleHandsFree,
+                  onPressed: _controller.isTalkPressed
+                      ? null
+                      : _controller.toggleHandsFree,
                   style: TextButton.styleFrom(
                     backgroundColor: isHandsFree
                         ? const Color(0xFF16A34A)
@@ -537,6 +543,7 @@ class _BottomControlDock extends StatelessWidget {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final isRecording = controller.isRecording;
+    final connecting = controller.isConnectingMic;
     final showMeter = controller.isHandsFree || isRecording;
     final meterColor = controller.isAutoRecording
         ? const Color(0xFF16A34A)
@@ -568,7 +575,9 @@ class _BottomControlDock extends StatelessWidget {
                         duration: const Duration(milliseconds: 100),
                         padding: const EdgeInsets.symmetric(vertical: 16),
                         decoration: BoxDecoration(
-                          color: controller.isAutoRecording
+                          color: connecting
+                              ? const Color(0xFF92400E)
+                              : controller.isAutoRecording
                               ? const Color(0xFF16A34A)
                               : isRecording
                               ? const Color(0xFFDC2626)
@@ -581,7 +590,9 @@ class _BottomControlDock extends StatelessWidget {
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
                             Icon(
-                              isRecording
+                              connecting
+                                  ? Icons.hourglass_top
+                                  : isRecording
                                   ? Icons.mic
                                   : controller.isHandsFree
                                   ? Icons.hearing
@@ -591,13 +602,13 @@ class _BottomControlDock extends StatelessWidget {
                             const SizedBox(width: 8),
                             Flexible(
                               child: Text(
-                                controller.isAutoRecording
+                                connecting
+                                    ? l10n.connectingMic
+                                    : controller.isAutoRecording
                                     ? l10n.listeningHandsFree
                                     : isRecording
                                     ? l10n.releaseToSend
-                                    : controller.isHandsFree &&
-                                          controller.isTurnActive &&
-                                          !controller.settings.handsFreeBargeIn
+                                    : controller.waitingForReply
                                     ? l10n.speakingMicPaused
                                     : controller.isHandsFree
                                     ? l10n.handsFreeActiveSpeak
@@ -649,8 +660,12 @@ class _BottomControlDock extends StatelessWidget {
                     child: TextField(
                       key: const Key('chat_text_input'),
                       controller: textController,
+                      readOnly: controller.sendingDraft,
                       textInputAction: TextInputAction.send,
-                      onSubmitted: (_) => onSubmitText(),
+                      onSubmitted:
+                          controller.isCallActive || controller.sendingDraft
+                          ? null
+                          : (_) => onSubmitText(),
                       decoration: InputDecoration(
                         hintText: l10n.typeMessageHint,
                         isDense: true,
@@ -667,7 +682,10 @@ class _BottomControlDock extends StatelessWidget {
                   const SizedBox(width: 8),
                   FilledButton(
                     key: const Key('send_text_button'),
-                    onPressed: onSubmitText,
+                    onPressed:
+                        controller.isCallActive || controller.sendingDraft
+                        ? null
+                        : onSubmitText,
                     child: Text(l10n.send),
                   ),
                 ],

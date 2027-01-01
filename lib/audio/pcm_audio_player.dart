@@ -9,6 +9,7 @@ import '../core/constants.dart';
 /// Abstraction for gapless low-latency streaming 16-bit LE mono PCM playback.
 abstract class PcmPlayback {
   bool get isPlaying;
+  Future<void> setPaused(bool paused);
   Future<void> enqueue(
     Uint8List pcmBytes, {
     int sampleRate = AppConstants.ttsSampleRate,
@@ -27,6 +28,7 @@ abstract class PcmSoundBackend {
     required bool voiceCommunication,
   });
   void setOnDrainedCallback(VoidCallback? callback);
+  Future<void> setPaused(bool paused);
   Future<void> feed(Uint8List pcmBytes);
   Future<void> release();
 }
@@ -64,6 +66,10 @@ class NativePcmSoundBackend implements PcmSoundBackend {
   }
 
   @override
+  Future<void> setPaused(bool paused) =>
+      _channel.invokeMethod<void>('pause', paused);
+
+  @override
   Future<void> feed(Uint8List pcmBytes) async {
     await _channel.invokeMethod<bool>('feed', {'buffer': pcmBytes});
   }
@@ -99,6 +105,42 @@ class FlutterPcmAudioPlayer implements PcmPlayback {
   DateTime? _playbackEndsAt;
   Completer<void>? _drainCompleter;
   Timer? _fallbackDrainTimer;
+  Completer<void>? _resume;
+  DateTime? _pausedAt;
+
+  @override
+  Future<void> setPaused(bool paused) async {
+    if (!_initialized || paused == (_resume != null)) return;
+    if (paused) {
+      _resume = Completer<void>();
+      _pausedAt = DateTime.now();
+      _fallbackDrainTimer?.cancel();
+    } else {
+      if (_playbackEndsAt != null) {
+        _playbackEndsAt = _playbackEndsAt!.add(
+          DateTime.now().difference(_pausedAt!),
+        );
+      }
+      _resume!.complete();
+      _resume = null;
+      _pausedAt = null;
+      _scheduleDrainTimeout();
+    }
+    await _backend.setPaused(paused);
+  }
+
+  void _scheduleDrainTimeout() {
+    if (_resume != null || _drainCompleter == null) return;
+    final now = DateTime.now();
+    final remaining = _playbackEndsAt != null && _playbackEndsAt!.isAfter(now)
+        ? _playbackEndsAt!.difference(now)
+        : Duration.zero;
+    _fallbackDrainTimer?.cancel();
+    _fallbackDrainTimer = Timer(
+      remaining + const Duration(milliseconds: 350),
+      _completeDrain,
+    );
+  }
 
   // Feed roughly 200 ms of audio per native feed call (~9600 bytes at 24 kHz).
   static const int _chunkTargetMs = 200;
@@ -139,7 +181,12 @@ class FlutterPcmAudioPlayer implements PcmPlayback {
     _streamFinished = false;
     _fallbackDrainTimer?.cancel();
     _fallbackDrainTimer = null;
+    final generation = _generation;
     await _ensureInitialized(sampleRate, voiceCommunication);
+    if (generation != _generation) {
+      await _releaseNative();
+      return;
+    }
 
     // Align to 2-byte 16-bit PCM sample boundary across arbitrary SSE chunk splits.
     Uint8List aligned;
@@ -174,25 +221,19 @@ class FlutterPcmAudioPlayer implements PcmPlayback {
 
     if (!_nativeDrained) {
       _drainCompleter ??= Completer<void>();
-      final now = DateTime.now();
-      final remaining = _playbackEndsAt != null && _playbackEndsAt!.isAfter(now)
-          ? _playbackEndsAt!.difference(now)
-          : Duration.zero;
-      _fallbackDrainTimer?.cancel();
-      _fallbackDrainTimer = Timer(
-        remaining + const Duration(milliseconds: 350),
-        _completeDrain,
-      );
+      _scheduleDrainTimeout();
       await _drainCompleter!.future;
       _fallbackDrainTimer?.cancel();
       _fallbackDrainTimer = null;
     }
 
+    if (_resume != null) await _resume!.future;
     if (gen != _generation || !_streamFinished) return;
 
     if (_hardwareTailBuffer > Duration.zero) {
       await Future<void>.delayed(_hardwareTailBuffer);
     }
+    if (_resume != null) await _resume!.future;
     if (gen != _generation || !_streamFinished) return;
 
     _isPlaying = false;
@@ -226,7 +267,7 @@ class FlutterPcmAudioPlayer implements PcmPlayback {
         if (bytes.isEmpty) continue;
 
         final frames = bytes.length ~/ 2;
-        final now = DateTime.now();
+        final now = _pausedAt ?? DateTime.now();
         final base = (_playbackEndsAt != null && _playbackEndsAt!.isAfter(now))
             ? _playbackEndsAt!
             : now;
@@ -248,6 +289,9 @@ class FlutterPcmAudioPlayer implements PcmPlayback {
   @override
   Future<void> stop() async {
     _generation++;
+    _resume?.complete();
+    _resume = null;
+    _pausedAt = null;
     _fallbackDrainTimer?.cancel();
     _fallbackDrainTimer = null;
     _queue.clear();
