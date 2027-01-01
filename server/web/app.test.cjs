@@ -384,6 +384,20 @@ test('voice clips are sent once per connection and checked before sending', asyn
   assert.match(c.elements.refFileStatus.textContent, /8 MiB/);
 });
 
+test('the header shows the server version from public config', async () => {
+  const c = await client({ '/api/config': { version: '1.2.3' } });
+  assert.equal(c.elements.serverVersion.textContent, 'v1.2.3');
+  const dirty = await client({ '/api/config': { version: '1.2.3+dirty' } });
+  assert.equal(dirty.elements.serverVersion.textContent, 'v1.2.3*');
+  assert.equal(dirty.elements.serverVersion.title, '1.2.3+dirty');
+  const dev = await client({ '/api/config': { version: 'devel' } });
+  assert.equal(dev.elements.serverVersion.textContent, 'devel');
+  const version = '0.0.0-20270101000000-abcdef123456+dirty';
+  const local = await client({ '/api/config': { version } });
+  assert.equal(local.elements.serverVersion.textContent, 'abcdef123456*');
+  assert.equal(local.elements.serverVersion.title, version);
+});
+
 test('oversized turn messages fail locally without closing the socket', async () => {
   const c = await client({ '/api/config': { max_upload_bytes: 1024 } });
   c.done();

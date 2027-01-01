@@ -4,7 +4,7 @@
 
 The target architecture has two components.
 
-- **`server/`** — A standalone Go voice-chat server (`vchat`) with an embedded web UI (`embed.FS`),
+- **`server/`** — A standalone Go voice-chat server (`home-chat`) with an embedded web UI (`embed.FS`),
   replacing [`hangxie/ray-images/serve/chat`](https://github.com/hangxie/ray-images/tree/main/serve/chat).
 - **Flutter mobile app (Android + iOS)** — A native voice-chat client talking to `server/` over
   WebSocket with Zitadel OIDC authentication.
@@ -35,7 +35,7 @@ flowchart TD
   Mobile["Flutter Mobile App<br/>Zitadel PKCE · Local VAD · Native Audio"]
   Web["Embedded Web UI<br/>Zitadel Login · Browser VAD · WebCodecs"]
   LB["Ingress / Load Balancer<br/>vchat.homelab.xiehang.com"]
-  Srv["Go vchat Server (2+ stateless replicas)<br/>Auth · WS Hub · Turn Orchestrator · Opus Encoder"]
+  Srv["HomeChat Server (2+ stateless replicas)<br/>Auth · WS Hub · Turn Orchestrator · Opus Encoder"]
   STT["STT Service<br/>POST /audio/transcriptions"]
   LLM["LLM Service<br/>POST /chat/completions"]
   TTS["TTS Service<br/>POST /audio/speech (SSE PCM)"]
@@ -51,7 +51,7 @@ flowchart TD
 ```
 
 ### Why a standalone Go server in a monorepo
-- **Standalone Go service**: `vchat` is pure I/O orchestration (many idle WebSockets, HTTP
+- **Standalone Go service**: `home-chat` is pure I/O orchestration (many idle WebSockets, HTTP
   streaming, instant `context.CancelFunc` teardown, future concurrent MCP tool fan-out). Go gives
   tiny memory footprint (~20 MB), clean concurrency without Ray Serve's `max_ongoing_requests`
   slot limits, and decouples UI/chat/MCP releases from heavy GPU `ray-images` builds.
@@ -59,8 +59,8 @@ flowchart TD
   lets the WebSocket protocol, server, web UI, and mobile client evolve in lockstep.
 
 ### Repository Layout
-- `server/` — Go `vchat` service:
-  - `cmd/vchat/` — Entrypoint, graceful shutdown.
+- `server/` — HomeChat Go service:
+  - `cmd/home-chat/` — Entrypoint and graceful shutdown.
   - `internal/config/` — Environment configuration (`VCHAT_*`).
   - `internal/app/` — HTTP router, REST endpoints, and static Web UI handler.
   - `internal/auth/` — Zitadel JWT access token verifier (mobile) and stateless AES-GCM
@@ -76,7 +76,7 @@ flowchart TD
     via `embed.FS`.
 - `lib/` — Flutter mobile client:
   - `lib/core/` — Pure-Dart VAD, WAV encoder, `OggOpusParser`, conversation models, constants.
-  - `lib/services/` — `OidcAuthService` (Zitadel PKCE), `VchatClient` (`WS /api/ws` + REST), and
+  - `lib/services/` — `OidcAuthService` (Zitadel PKCE), `HomeChatClient` (`WS /api/ws` + REST), and
     `SettingsStore`.
   - `lib/audio/` — Mic capture (`record`), OS audio session (`audio_session`), native audio playback
     bridge (`VoicePcmPlayer.kt` / `AppDelegate.swift` with native Opus decoding).
@@ -181,10 +181,11 @@ The web app can leave **User Info inside ID Token** disabled. After verifying th
 
 ### Monitoring
 
-`GET /health` returns `status` and `version` without calling any peers. Each replica exposes its own metrics. Scrape each replica separately. Request IDs, turn IDs, identity data and conversation contents are excluded from metric labels.
+`GET /health` returns `status` and `version` without calling any peers. Go derives the version from the server module’s build information. Tagged releases use `server/vX.Y.Z`, development builds can include a commit and `+dirty`, and builds without version metadata report `devel`. The server logs this version at startup and exposes it in the `version` label of `vchat_build_info`. The web header reads it from `/api/config` and shortens development versions to the commit ID with `*` for local changes. Each replica exposes its own metrics. Scrape each replica separately. Request IDs, turn IDs, identity data and conversation contents are excluded from metric labels.
 
 | Metric | Meaning |
 | --- | --- |
+| `vchat_build_info` | Gauge with value 1 and the server version in the `version` label |
 | `vchat_websocket_connections`, `vchat_active_turns` | Open sockets and turns currently being processed |
 | `vchat_turns_total` | Processed turns by `result` (`completed`, `canceled`, `failed`) |
 | `vchat_turn_duration_seconds`, `vchat_first_audio_seconds` | Server processing time and time to first outbound audio frame, excluding client recording, upload and playback |
@@ -498,7 +499,7 @@ On iOS, both modes use `AVAudioSession` with `.playAndRecord`, `.voiceChat`,
 
 ## 8. Next Steps
 
-- **Deploy `server/`**: Build `server/Dockerfile`, configure Zitadel Web + Native PKCE apps, and
+- **Deploy `server/`**: Use a [server release](release.md#server-container-image) or build `server/Dockerfile`, configure Zitadel Web + Native PKCE apps, and
   deploy 2+ replicas behind `vchat.homelab.xiehang.com`.
 - **MCP tool calling**: Plug `github.com/modelcontextprotocol/go-sdk` into `server/internal/turn/`
   via `Orchestrator.SetToolExecutor` and `VCHAT_MCP_CONFIG` (clients can render

@@ -4,9 +4,9 @@
 !go.sum
 !cmd/
 cmd/*
-!cmd/vchat/
-cmd/vchat/*
-!cmd/vchat/*.go
+!cmd/home-chat/
+cmd/home-chat/*
+!cmd/home-chat/*.go
 !internal/
 internal/*
 !internal/*/

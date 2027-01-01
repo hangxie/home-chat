@@ -4,9 +4,19 @@ HomeChat includes a Go server with an embedded web client and a Flutter app for 
 
 ## Server and web client
 
+[Server releases](https://github.com/hangxie/home-chat/releases) tagged `server/vX.Y.Z` include standalone `home-chat-linux-amd64` (x86-64) and `home-chat-linux-arm64` (AArch64) executables. Download the matching file and `SHA256SUMS` from the same release. For example, on x86-64 run the following commands from the download directory. Configure the backend URLs as shown below.
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+chmod +x home-chat-linux-amd64
+VCHAT_LISTEN_ADDR=127.0.0.1:8090 ./home-chat-linux-amd64
+```
+
+The web client is embedded. Install FFmpeg for Opus encoding or use PCM without it. Run `make server-binaries` to build both Linux executables and their checksums in `build/server/`.
+
 The [Go server](server/) serves the [web client](server/web/) and coordinates speech recognition, chat completions, and speech synthesis. It streams audio over `/api/ws` using Ogg Opus or PCM.
 
-Use Go 1.26 and install FFmpeg for Opus encoding. For local development, start the server on a separate port from the LLM service.
+For local development with Go 1.26, start the server on a separate port from the LLM service.
 
 ```bash
 export VCHAT_LISTEN_ADDR=127.0.0.1:8090
@@ -23,7 +33,18 @@ Hands-free keeps the microphone open to detect interruptions and filters low-fre
 
 For browser login set `VCHAT_OIDC_ISSUER` and `VCHAT_OIDC_WEB_CLIENT_ID`. Bearer authentication requires JWT access tokens and the Zitadel project ID of the backend API in `VCHAT_OIDC_AUDIENCE`. Mobile clients should request the scopes from `/api/config`, including the [Zitadel project audience scope](https://zitadel.com/docs/apis/openidoauth/scopes). Voice references accept uploaded clips up to 8 MiB. The web client reuses the clip on the same connection.
 
-Run `make server-check` with Node.js and Go installed to check the web client, verify formatting, vet the code, run Go tests with the race detector, and verify the server builds without CGO. Build the container with `docker build -t vchat ./server`. [Server releases](docs/release.md#server-container-image) publish the server and embedded web client together as `ghcr.io/hangxie/home-chat/vchat:X.Y.Z` for Linux amd64. Pass backend URLs and credentials at runtime. Use addresses reachable from inside the container.
+Run `make server-check` with Node.js and Go installed to check the web client, verify formatting, vet the code, run Go tests with the race detector, and verify the server builds without CGO.
+
+Build the container from source with `docker build -t home-chat ./server`. This build reports `devel` because the Docker context excludes Git metadata.
+
+To package a Git-stamped executable, run the following commands. For an ARM64 image, replace `linux/amd64` with `linux/arm64`. The builder must be able to run ARM64 commands, either on an ARM64 host or through [emulation such as QEMU](https://docs.docker.com/build/building/multi-platform/#qemu).
+
+```bash
+make server-binaries
+docker build --platform linux/amd64 -f server/Dockerfile --build-arg BINARY_SOURCE=prebuilt -t home-chat build/server
+```
+
+[Server releases](docs/release.md#server-container-image) publish the server and embedded web client together as `ghcr.io/hangxie/home-chat:X.Y.Z` for Linux amd64. Pass backend URLs and credentials at runtime. Use addresses reachable from inside the container.
 
 ### Logs and monitoring
 
@@ -45,12 +66,14 @@ VCHAT_LOG_LEVEL=debug make server-run
 To isolate backend calls and turn summaries, run the following command. Trace includes events labeled `DEBUG`.
 
 ```bash
-VCHAT_LOG_LEVEL=trace make server-run 2>&1 | grep -E 'vchat listening|peer=(stt|llm|tts)|round trip'
+VCHAT_LOG_LEVEL=trace make server-run 2>&1 | grep -E 'HomeChat starting|HomeChat listening|peer=(stt|llm|tts)|round trip'
 ```
 
 Run `VCHAT_LOG_LEVEL=trace make server-run` and follow one voice turn by its server-generated `trace_id`. Look for `from=client to=server`, then the STT, LLM and TTS exchanges, and `from=server to=client`. The server forwards the same ID to peers in `X-Request-ID`. The connection's `request_id` stays the same across turns. Each new turn gets a fresh trace.
 
 The final `round trip` measures time from receipt of `turn.start` through the final server write. It excludes microphone capture and playback on the client. LLM and TTS calls can overlap, so their durations need not sum to the elapsed time. For interruptions, look for `received turn.cancel` followed by a new `turn.start`. Speech detection happens in the browser. Logs omit conversation text, audio contents, credentials and query strings.
+
+The server logs its version at startup at INFO level. The web header reads `/api/config` and shows the release version or a short commit ID. An asterisk indicates local changes. Hover over the version or commit ID for the full server version. You can also read it from the `version` field in `/health` or the `vchat_build_info` gauge in `/metrics`.
 
 Both monitoring endpoints are public, including when OIDC is enabled. Restrict `/metrics` at the ingress if aggregate usage should stay private.
 

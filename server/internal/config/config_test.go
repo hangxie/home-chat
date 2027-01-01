@@ -1,6 +1,26 @@
 package config
 
-import "testing"
+import (
+	"runtime/debug"
+	"testing"
+)
+
+func TestBuildVersion(t *testing.T) {
+	for input, want := range map[string]string{
+		"v1.2.3": "1.2.3",
+		"v0.0.0-20270101000000-abcdef123456+dirty": "0.0.0-20270101000000-abcdef123456+dirty",
+		"(devel)": "devel",
+		"":        "devel",
+	} {
+		info := &debug.BuildInfo{Main: debug.Module{Version: input}}
+		if got := buildVersion(info, true); got != want {
+			t.Errorf("buildVersion(%q) = %q, want %q", input, got, want)
+		}
+	}
+	if buildVersion(nil, false) != "devel" {
+		t.Fatal("missing build info should report devel")
+	}
+}
 
 func TestServerEnvironment(t *testing.T) {
 	t.Setenv("CHAT_LOG_LEVEL", "debug")

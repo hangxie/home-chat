@@ -23,7 +23,7 @@ define run_with_defines
 endef
 
 .PHONY: help deps format format-check analyze test check client-check web-test \
-        server-run server-build server-test server-check \
+        server-run server-build server-binaries server-test server-check \
         run-ios run-android build-ios-sim build-ios build-apk build-aab clean _run
 
 help: ## Show available targets
@@ -59,6 +59,7 @@ client-check: ## Check Flutter formatting, analysis and tests
 
 check: client-check server-check ## Run all client and server checks
 
+# go run needs explicit VCS stamping in a checkout. Source archives still report devel.
 server-run: SHELL := /bin/bash
 server-run: ## Run the Go server and save a copy of terminal output under build/
 	@set -eo pipefail; \
@@ -66,10 +67,20 @@ server-run: ## Run the Go server and save a copy of terminal output under build/
 	log="build/server-$$(date +%Y%m%d-%H%M%S)-$$$$.log"; \
 	(umask 077; set -C; : > "$$log"); \
 	echo "Server log: $$log"; \
-	(cd server && $(GO) run ./cmd/vchat) 2>&1 | tee -i -a "$$log"
+	(cd server && $(GO) run -buildvcs=true ./cmd/home-chat) 2>&1 | tee -i -a "$$log"
 
-server-build: ## Build the pure-Go vchat server binary (CGO_ENABLED=0)
-	cd server && CGO_ENABLED=0 $(GO) build -trimpath -o ../build/vchat ./cmd/vchat
+server-build: ## Build the pure-Go HomeChat server binary (CGO_ENABLED=0)
+	cd server && CGO_ENABLED=0 $(GO) build -trimpath -o ../build/home-chat ./cmd/home-chat
+
+server-binaries: ## Cross-compile Linux amd64 and arm64 servers with SHA-256 checksums
+	mkdir -p build/server
+	@set -e; for arch in amd64 arm64; do \
+		CGO_ENABLED=0 GOOS=linux GOARCH=$$arch $(GO) -C server build -trimpath -ldflags="-s -w" -o ../build/server/home-chat-linux-$$arch ./cmd/home-chat; \
+	done
+	cd build/server && { \
+		if command -v sha256sum >/dev/null; then sha256sum home-chat-linux-amd64 home-chat-linux-arm64; \
+		else shasum -a 256 home-chat-linux-amd64 home-chat-linux-arm64; fi; \
+	} > SHA256SUMS
 
 server-test: ## Run Go server tests with race detector
 	cd server && $(GO) test -race -v ./...
@@ -77,7 +88,7 @@ server-test: ## Run Go server tests with race detector
 server-check: web-test ## Verify Go formatting, vet, tests, and build
 	@unformatted="$$(cd server && gofmt -l .)"; \
 	if [ -n "$$unformatted" ]; then echo "Unformatted Go files:"; echo "$$unformatted"; exit 1; fi
-	cd server && $(GO) vet ./... && $(GO) test -race ./... && CGO_ENABLED=0 $(GO) build -o /dev/null ./cmd/vchat
+	cd server && $(GO) vet ./... && $(GO) test -race ./... && CGO_ENABLED=0 $(GO) build -o /dev/null ./cmd/home-chat
 
 run-ios: ## Run on connected iOS device or simulator (optional DEVICE=<id>)
 	@dev="$(DEVICE)"; \
@@ -118,4 +129,4 @@ build-aab: ## Build release Android App Bundle
 
 clean: ## Remove build artifacts
 	$(FLUTTER) clean
-	rm -f build/vchat
+	rm -f build/home-chat

@@ -1,0 +1,130 @@
+name: Server release
+
+on:
+  pull_request:
+    paths:
+      - server/**
+      - go.mod
+      - Makefile
+      - .github/workflows/server-release.yml
+  push:
+    tags: ['server/v*']
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - run: make server-binaries
+      - name: Test both Linux executables
+        working-directory: build/server
+        run: |
+          sha256sum -c SHA256SUMS
+          sudo apt-get update
+          sudo apt-get install -y qemu-user
+          smoke_test() (
+            arch=$1
+            shift
+            export VCHAT_LISTEN_ADDR=127.0.0.1:8091
+            "$@" &
+            pid=$!
+            trap 'kill "$pid" 2>/dev/null || true' EXIT
+            curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8091/health > "$RUNNER_TEMP/health-$arch.json"
+            jq -e '.status == "ok"' "$RUNNER_TEMP/health-$arch.json"
+            curl -fsS http://127.0.0.1:8091/assets/app.js -o /dev/null
+            kill -TERM "$pid"
+            wait "$pid"
+            trap - EXIT
+          )
+          smoke_test amd64 ./home-chat-linux-amd64
+          smoke_test arm64 qemu-aarch64 ./home-chat-linux-arm64
+      - name: Build the image from source
+        run: |
+          go_version=$(awk -F '[ .]+' '$1 == "go" {print $2 "." $3}' server/go.mod)
+          grep -Fx "ARG GO_VERSION=$go_version" server/Dockerfile
+          docker build --tag home-chat:source ./server
+      - name: Verify the source image reports a development build
+        run: |
+          docker run -d --name home-chat-source -p 127.0.0.1:8092:8080 home-chat:source
+          trap 'docker logs home-chat-source; docker rm -f home-chat-source' EXIT
+          curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8092/health |
+            jq -e '.status == "ok" and .version == "devel"'
+      - name: Package the tested amd64 executable
+        run: |
+          docker build --platform linux/amd64 -f server/Dockerfile --build-arg BINARY_SOURCE=prebuilt --tag home-chat:test \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" build/server
+      - name: Smoke test the image
+        run: |
+          docker run -d --name home-chat -p 127.0.0.1:8090:8080 home-chat:test
+          trap 'docker logs home-chat && docker rm -f home-chat' EXIT
+          docker exec home-chat ffmpeg -version
+          docker cp home-chat:/usr/local/bin/home-chat image-binary
+          cmp image-binary build/server/home-chat-linux-amd64
+          curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8090/health > health.json
+          jq -e '.status == "ok" and .version != "devel" and (.version | endswith("+dirty") | not)' health.json
+          curl -fsS http://127.0.0.1:8090/ -o /dev/null
+          curl -fsS http://127.0.0.1:8090/metrics -o /dev/null
+          for arch in amd64 arm64; do
+            jq -e --slurpfile image health.json '.version == $image[0].version' "$RUNNER_TEMP/health-$arch.json"
+          done
+      - name: Save tested executables for publication
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          name: server-binaries
+          if-no-files-found: error
+          path: |
+            build/server/home-chat-linux-amd64
+            build/server/home-chat-linux-arm64
+            build/server/SHA256SUMS
+      - name: Publish the tested image to GitHub Container Registry
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=${GITHUB_REF_NAME#server/v}
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          jq -e --arg version "$version" '.version == $version' health.json
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$version"
+          docker tag home-chat:test "$image"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image"
+
+  release:
+    if: github.event_name == 'push'
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: server-binaries
+          path: build/server
+      - name: Attach Linux executables to the server release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        working-directory: build/server
+        run: |
+          sha256sum -c SHA256SUMS
+          version=${GITHUB_REF_NAME#server/v}
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$version"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest=false \
+            --title "HomeChat server v$version" \
+            --notes "Linux amd64 and arm64 executables include the web client. Install FFmpeg for Opus encoding. Container image $image (linux/amd64). Commit $GITHUB_SHA." \
+            home-chat-linux-amd64 home-chat-linux-arm64 SHA256SUMS
