@@ -660,8 +660,10 @@ class _BottomControlDock extends StatelessWidget {
                     child: TextField(
                       key: const Key('chat_text_input'),
                       controller: textController,
+                      readOnly: controller.sendingDraft,
                       textInputAction: TextInputAction.send,
-                      onSubmitted: controller.isCallActive
+                      onSubmitted:
+                          controller.isCallActive || controller.sendingDraft
                           ? null
                           : (_) => onSubmitText(),
                       decoration: InputDecoration(
@@ -680,7 +682,10 @@ class _BottomControlDock extends StatelessWidget {
                   const SizedBox(width: 8),
                   FilledButton(
                     key: const Key('send_text_button'),
-                    onPressed: controller.isCallActive ? null : onSubmitText,
+                    onPressed:
+                        controller.isCallActive || controller.sendingDraft
+                        ? null
+                        : onSubmitText,
                     child: Text(l10n.send),
                   ),
                 ],

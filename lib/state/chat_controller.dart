@@ -117,6 +117,8 @@ class ChatController extends ChangeNotifier {
   final HandsFreeService? handsFreeService;
   bool _callActive = false;
   bool _toggling = false;
+  bool _sendingDraft = false;
+  Future<void>? _audioRelease;
   int _callGeneration = 0;
   final VadDetector _vad;
 
@@ -168,6 +170,7 @@ class ChatController extends ChangeNotifier {
   String get summary => _summary;
   bool get isCompacting => _compacting;
 
+  bool get sendingDraft => _sendingDraft;
   bool get isCallActive => _callActive;
   bool get isHandsFree => _isHandsFree;
   bool get isConnectingMic =>
@@ -300,6 +303,7 @@ class ChatController extends ChangeNotifier {
       _isManualRecording = false;
       _utteranceChunks.clear();
       await _stopMicStream();
+      await _releaseIdleFocus();
       _setIdleStatus();
     }
   }
@@ -345,6 +349,7 @@ class ChatController extends ChangeNotifier {
     } finally {
       _startingManualRecording = false;
       notifyListeners();
+      if (!_isManualRecording) await _releaseIdleFocus();
     }
   }
 
@@ -374,6 +379,7 @@ class ChatController extends ChangeNotifier {
 
     if (!valid) {
       _setStatus('Too short; hold while speaking.');
+      await _releaseIdleFocus();
       return;
     }
 
@@ -382,7 +388,7 @@ class ChatController extends ChangeNotifier {
       sampleRate: AppConstants.sttSampleRate,
     );
     if (id != _utteranceId || _callActive) {
-      if (_activeTurn == null) await _audioCapture.releaseBluetooth();
+      if (_activeTurn == null) await _releaseAudio();
       return;
     }
     await _runTurn(wavBytes: wavBytes, releasedAt: DateTime.now());
@@ -489,8 +495,28 @@ class ChatController extends ChangeNotifier {
   /// Send a typed text message (interrupts any active turn and speaks the LLM reply).
   Future<void> sendText(String rawText, {VoidCallback? onAccepted}) async {
     final text = rawText.trim();
-    if (text.isEmpty) return;
-    await _runTurn(typedText: text, onAccepted: onAccepted);
+    if (text.isEmpty || _callActive || _sendingDraft) return;
+    // Guard setup synchronously, including two sends before the next frame.
+    // Once accepted, another message may interrupt the reply as usual.
+    _sendingDraft = true;
+    notifyListeners();
+    var accepted = false;
+    try {
+      await _runTurn(
+        typedText: text,
+        onAccepted: () {
+          accepted = true;
+          _sendingDraft = false;
+          onAccepted?.call();
+          notifyListeners();
+        },
+      );
+    } finally {
+      if (!accepted) {
+        _sendingDraft = false;
+        notifyListeners();
+      }
+    }
   }
 
   /// Barge-in: cancel in-flight STT/LLM/TTS requests, stop PCM playback immediately,
@@ -504,7 +530,7 @@ class ChatController extends ChangeNotifier {
     await _pcmPlayer.stop();
     if (turn != null && _activeTurn == turn) {
       _finishTurn(turn, interrupted: true);
-      await _releaseTurnAudio(turn);
+      await _releaseAudio(turn);
     }
     if (resumeHandsFree && _isHandsFree && !_isManualRecording) {
       await _resumeHandsFreeMic();
@@ -512,11 +538,34 @@ class ChatController extends ChangeNotifier {
     }
   }
 
-  Future<void> _releaseTurnAudio(_ActiveTurn turn) async {
-    if (turn.stoppingCapture != null) await turn.stoppingCapture;
+  // Recorder cancellation can reset Android's mode after an await. A new
+  // recording must wait for that reset before it configures its own route.
+  Future<void> _releaseAudio([_ActiveTurn? turn]) async {
+    while (_audioRelease != null) {
+      await _audioRelease;
+    }
+    final release = _finishAudioRelease(turn);
+    _audioRelease = release;
+    try {
+      await release;
+    } finally {
+      _audioRelease = null;
+    }
+  }
+
+  Future<void> _finishAudioRelease(_ActiveTurn? turn) async {
+    final stopping = turn?.stoppingCapture;
+    if (stopping != null) await stopping;
     if (_activeTurn != null) return;
     if (_audioCapture.holdingBluetooth) await _audioCapture.releaseBluetooth();
-    if (!_isHandsFree && !_micActive && _activeTurn == null) {
+    await _releaseIdleFocus();
+  }
+
+  Future<void> _releaseIdleFocus() async {
+    if (!_isHandsFree &&
+        !_micActive &&
+        !_startingManualRecording &&
+        _activeTurn == null) {
       await handsFreeService?.releaseFocus();
     }
   }
@@ -536,6 +585,9 @@ class ChatController extends ChangeNotifier {
     bool handsFree = false,
     bool requestFocus = true,
   }) async {
+    while (_audioRelease != null) {
+      await _audioRelease;
+    }
     if (_callActive) return false;
     if (_micActive) return true;
     final generation = _callGeneration;
@@ -775,7 +827,7 @@ class ChatController extends ChangeNotifier {
     // A call can arrive while the player or microphone is stopping.
     // Avoid taking focus back from Telecom during turn setup.
     if (_callActive || generation != _callGeneration) {
-      if (_activeTurn == null) await _audioCapture.releaseBluetooth();
+      if (_activeTurn == null) await _releaseAudio();
       return;
     }
 
@@ -793,7 +845,7 @@ class ChatController extends ChangeNotifier {
     }
 
     if (_callActive || generation != _callGeneration) {
-      if (_activeTurn == null) await _audioCapture.releaseBluetooth();
+      if (_activeTurn == null) await _releaseAudio();
       return;
     }
     final cancelToken = CancelToken();
@@ -991,7 +1043,7 @@ class ChatController extends ChangeNotifier {
         await interrupt(resumeHandsFree: !_micActive);
       }
     } finally {
-      if (!turn.cancelled) await _releaseTurnAudio(turn);
+      if (!turn.cancelled) await _releaseAudio(turn);
       // Also start a hands-free mic requested during a push-to-talk reply.
       if (_isHandsFree &&
           !_micActive &&

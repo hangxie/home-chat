@@ -96,6 +96,7 @@ class _FakeAudioCapture implements AudioCapture {
     bool voiceCommunication = false,
   }) async {
     startCount++;
+    if (failStart) throw StateError('mic busy');
     _controller = StreamController<Uint8List>.broadcast();
     return _controller!.stream;
   }
@@ -113,10 +114,15 @@ class _FakeAudioCapture implements AudioCapture {
   @override
   bool holdingBluetooth = false;
   bool bluetooth = false;
+  Completer<void>? releaseGate;
+  final releasing = Completer<void>();
+  bool failStart = false;
 
   @override
   Future<void> releaseBluetooth() async {
     holdingBluetooth = false;
+    if (!releasing.isCompleted) releasing.complete();
+    await releaseGate?.future;
   }
 
   @override
@@ -403,6 +409,66 @@ void main() {
     },
   );
 
+  test('double send during audio setup accepts only one draft', () async {
+    player.stopGate = Completer<void>();
+    player.playbackGate = Completer<void>();
+    var accepted = 0;
+    Future<void> send() =>
+        controller.sendText('Hello', onAccepted: () => accepted++);
+    final first = send();
+    final second = send();
+    expect(controller.sendingDraft, isTrue);
+    expect(player.stopCount, 1);
+    player.stopGate!.complete();
+    await player.firstChunk.future.timeout(const Duration(seconds: 2));
+    expect(controller.sendingDraft, isFalse);
+    player.playbackGate!.complete();
+    await Future.wait([first, second]);
+    expect(accepted, 1);
+    expect(controller.log, hasLength(2));
+    expect(controller.history, hasLength(2));
+  });
+
+  test('short standalone press releases focus without a reply', () async {
+    capture.bluetooth = true;
+    await controller.pressTalk();
+    await controller.releaseTalk();
+    expect(service.releases, 1);
+    expect(controller.log, isEmpty);
+    expect(capture.holdingBluetooth, isFalse);
+  });
+
+  test('failed standalone mic start releases focus', () async {
+    capture.failStart = true;
+    await controller.pressTalk();
+    await controller.releaseTalk();
+    expect(service.releases, 1);
+    expect(controller.isRecording, isFalse);
+    expect(controller.statusText, contains('mic busy'));
+  });
+
+  test('new press waits for Bluetooth reset and keeps its focus', () async {
+    capture.bluetooth = true;
+    capture.releaseGate = Completer<void>();
+    await controller.pressTalk();
+    capture.emitPcm(Uint8List(12800));
+    await Future<void>.delayed(const Duration(milliseconds: 340));
+    final reply = controller.releaseTalk();
+    await capture.releasing.future.timeout(const Duration(seconds: 2));
+    final requests = session.requests.length;
+    final nextPress = controller.pressTalk();
+    await Future<void>.delayed(Duration.zero);
+    expect(session.requests, hasLength(requests));
+    expect(capture.startCount, 1);
+    capture.releaseGate!.complete();
+    await Future.wait([reply, nextPress]);
+    expect(capture.startCount, 2);
+    expect(controller.isRecording, isTrue);
+    expect(service.releases, 0);
+    await controller.releaseTalk();
+    expect(service.releases, 1);
+  });
+
   test('interrupt() barges in, stops playback, and preserves partial reply with ellipsis', () async {
     pauseMidLlm = true;
     final turnFuture = controller.sendText('Tell me a story');
@@ -559,6 +625,7 @@ void main() {
 
     expect(controller.isRecording, isFalse);
     expect(controller.statusText, 'Microphone ready — hold to talk.');
+    expect(service.releases, 1);
   });
 
   test('refreshLlmModels fetches /models and auto-selects when current model is missing', () async {
@@ -595,6 +662,7 @@ void main() {
       player.stopGate!.complete();
       await Future.wait([send, call]);
       expect(accepted, isFalse);
+      expect(controller.sendingDraft, isFalse);
       expect(controller.isTurnActive, isFalse);
       expect(session.requests, hasLength(requests));
       expect(service.releases, 1);
