@@ -4,6 +4,7 @@ import 'dart:collection';
 import 'package:flutter/foundation.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
+import '../audio/android_hands_free.dart';
 import '../audio/audio_recorder_service.dart';
 import '../audio/audio_session_manager.dart';
 import '../audio/pcm_audio_player.dart';
@@ -75,6 +76,7 @@ class ChatController extends ChangeNotifier {
     required this._audioSession,
     required this._audioCapture,
     required this._pcmPlayer,
+    this.handsFreeService,
     WakeLockService? wakeLock,
     VadConfig vadConfig = const VadConfig(),
   }) : _wakeLock = wakeLock ?? NativeWakeLockService(),
@@ -88,8 +90,10 @@ class ChatController extends ChangeNotifier {
   final AudioCapture _audioCapture;
   final PcmPlayback _pcmPlayer;
   final WakeLockService _wakeLock;
+  final HandsFreeService? handsFreeService;
+  bool _callActive = false;
   bool _toggling = false;
-  int _micGeneration = 0;
+  int _callGeneration = 0;
   final VadDetector _vad;
 
   AppSettings _settings = const AppSettings();
@@ -274,6 +278,7 @@ class ChatController extends ChangeNotifier {
 
   /// Start push-to-talk capture (barge-in if assistant is currently speaking/thinking).
   Future<void> pressTalk() async {
+    if (_callActive) return;
     _talkPressed = true;
     if (_isManualRecording || _startingManualRecording) return;
     _startingManualRecording = true;
@@ -356,13 +361,32 @@ class ChatController extends ChangeNotifier {
 
   Future<void> _toggleHandsFree() async {
     if (!_isHandsFree) {
+      final service = handsFreeService;
+      if (service != null) {
+        try {
+          // Android requires mic permission before promoting the service.
+          if (!await _audioCapture.hasPermission()) {
+            _setStatus('Microphone permission denied.');
+            return;
+          }
+          _callActive = await service.start(onCallChanged);
+        } catch (e) {
+          await service.stop();
+          _setStatus('Hands-free unavailable: $e');
+          return;
+        }
+      }
       // Starting a recorder releases a held Bluetooth route. If a reply is
       // in flight, let its player drain before opening the hands-free mic.
       final ready =
+          _callActive ||
           (_activeTurn != null &&
               defaultTargetPlatform == TargetPlatform.android) ||
           await _ensureMicStream(handsFree: true);
-      if (!ready) return;
+      if (!ready && !_callActive) {
+        await service?.stop();
+        return;
+      }
       _isHandsFree = true;
       _vad.resetAll();
       await _wakeLock.setEnabled(true);
@@ -370,7 +394,8 @@ class ChatController extends ChangeNotifier {
       notifyListeners();
     } else {
       _isHandsFree = false;
-      _micGeneration++;
+      _callGeneration++;
+      _callActive = false;
       _isAutoRecording = false;
       _utteranceChunks.clear();
       _vad.resetAll();
@@ -385,9 +410,34 @@ class ChatController extends ChangeNotifier {
         await stopping;
       }
       await _wakeLock.setEnabled(false);
+      await handsFreeService?.stop();
       if (_activeTurn == null) _setIdleStatus();
       notifyListeners();
     }
+  }
+
+  Future<void> onCallChanged(bool active) async {
+    if ((!_isHandsFree && !_toggling) || active == _callActive) return;
+    final generation = ++_callGeneration;
+    _callActive = active;
+    if (active) {
+      _talkPressed = false;
+      _utteranceId++;
+      _utteranceChunks.clear();
+      _isManualRecording = false;
+      _isAutoRecording = false;
+      _meterLevel = 0;
+      _vad.resetAll();
+      _setIdleStatus();
+      await Future.wait([interrupt(), _stopMicStream()]);
+      if (generation == _callGeneration) await handsFreeService?.releaseFocus();
+    } else {
+      // Let Telecom release the car audio route before reselecting the mic.
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      if (generation != _callGeneration || !_isHandsFree) return;
+      await _resumeHandsFreeMic();
+    }
+    if (generation == _callGeneration && _isHandsFree) _setIdleStatus();
   }
 
   /// Send a typed text message (interrupts any active turn and speaks the LLM reply).
@@ -429,8 +479,9 @@ class ChatController extends ChangeNotifier {
   }
 
   Future<bool> _ensureMicStream({bool handsFree = false}) async {
+    if (_callActive) return false;
     if (_micActive) return true;
-    final generation = _micGeneration;
+    final generation = _callGeneration;
     try {
       final useVoiceComm = _settings.handsFreeBargeIn;
       await _audioSession.ensureConfigured(voiceCommunication: useVoiceComm);
@@ -439,13 +490,13 @@ class ChatController extends ChangeNotifier {
         _setStatus('Microphone permission denied.');
         return false;
       }
-      if (generation != _micGeneration) return false;
+      if (generation != _callGeneration) return false;
       final stream = await _audioCapture.startPcmStream(
         sampleRate: AppConstants.sttSampleRate,
         handsFree: handsFree || _isHandsFree,
         voiceCommunication: useVoiceComm,
       );
-      if (generation != _micGeneration) {
+      if (generation != _callGeneration) {
         await _audioCapture.stop();
         return false;
       }
@@ -506,22 +557,25 @@ class ChatController extends ChangeNotifier {
   }
 
   Future<void> _resumeHandsFreeMic() async {
-    if (_recoveringMic || !_isHandsFree || _isManualRecording) return;
+    if (_callActive || _recoveringMic || !_isHandsFree || _isManualRecording) {
+      return;
+    }
     if (!_settings.handsFreeBargeIn && _activeTurn != null) return;
     _recoveringMic = true;
     try {
       _vad.resetAll();
       _zeroSilenceSeconds = 0;
       var ok = await _ensureMicStream();
-      if (!ok && _isHandsFree) {
+      if (!ok && _isHandsFree && !_callActive) {
         await Future<void>.delayed(const Duration(milliseconds: 300));
         if (_isHandsFree &&
             (_settings.handsFreeBargeIn || _activeTurn == null)) {
           ok = await _ensureMicStream();
         }
       }
-      if (!ok && _isHandsFree) {
+      if (!ok && _isHandsFree && !_callActive) {
         _isHandsFree = false;
+        await handsFreeService?.stop();
         _meterLevel = 0;
         await _wakeLock.setEnabled(false);
         notifyListeners();
@@ -532,7 +586,7 @@ class ChatController extends ChangeNotifier {
   }
 
   void _onMicData(Uint8List pcmBytes) {
-    if (pcmBytes.isEmpty) return;
+    if (_callActive || pcmBytes.isEmpty) return;
 
     if (_isManualRecording) {
       _utteranceChunks.add(pcmBytes);
@@ -624,7 +678,7 @@ class ChatController extends ChangeNotifier {
   }
 
   Future<void> _recoverHandsFreeMic() async {
-    if (_recoveringMic || !_isHandsFree) return;
+    if (_callActive || _recoveringMic || !_isHandsFree) return;
     _recoveringMic = true;
     try {
       await _stopMicStream();
@@ -648,7 +702,8 @@ class ChatController extends ChangeNotifier {
     DateTime? releasedAt,
     String? typedText,
   }) async {
-    final generation = _micGeneration;
+    if (_callActive) return;
+    final generation = _callGeneration;
     await interrupt();
     // In echo-safe half-duplex mode, pause hands-free mic during the turn so
     // TTS loudspeaker audio cannot echo back into the microphone.
@@ -670,7 +725,7 @@ class ChatController extends ChangeNotifier {
       }
     }
 
-    if (generation != _micGeneration) return;
+    if (_callActive || generation != _callGeneration) return;
     final cancelToken = CancelToken();
     final stopwatch = Stopwatch()..start();
     final turn = _ActiveTurn(
@@ -872,12 +927,14 @@ class ChatController extends ChangeNotifier {
       // Also start a hands-free mic requested during a push-to-talk reply.
       if (_isHandsFree &&
           !_micActive &&
+          !_callActive &&
           !turn.cancelled &&
           _activeTurn == null &&
           !_isManualRecording) {
         await Future<void>.delayed(const Duration(milliseconds: 250));
         if (_isHandsFree &&
             !_micActive &&
+            !_callActive &&
             _activeTurn == null &&
             !_isManualRecording) {
           await _resumeHandsFreeMic();
@@ -1068,7 +1125,13 @@ class ChatController extends ChangeNotifier {
   }
 
   void _setIdleStatus() {
-    _setStatus(_isHandsFree ? 'Hands-free: listening for speech' : '');
+    _setStatus(
+      _callActive
+          ? 'Hands-free paused for phone call'
+          : _isHandsFree
+          ? 'Hands-free: listening for speech'
+          : '',
+    );
   }
 
   static double _round2(double value) => (value * 100).roundToDouble() / 100.0;
@@ -1078,6 +1141,7 @@ class ChatController extends ChangeNotifier {
 
   @override
   void dispose() {
+    if (_isHandsFree) unawaited(handsFreeService?.stop());
     _activeTurn?.cancelToken.cancel();
     unawaited(_stopMicStream());
     unawaited(_wakeLock.setEnabled(false));

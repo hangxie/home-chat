@@ -528,6 +528,27 @@ void main() {
   });
 
   test(
+    'phone call releases the mic and resumes only if still enabled',
+    () async {
+      await controller.toggleHandsFree();
+      await controller.onCallChanged(true);
+      expect(capture.stopCount, 1);
+      expect(controller.isHandsFree, isTrue);
+      expect(controller.statusText, contains('paused'));
+      await controller.pressTalk();
+      expect(capture.startCount, 1);
+      await controller.onCallChanged(false);
+      expect(capture.startCount, 2);
+      expect(controller.statusText, contains('listening'));
+      await controller.onCallChanged(true);
+      await controller.toggleHandsFree();
+      await controller.onCallChanged(false);
+      expect(capture.startCount, 2);
+      expect(controller.isHandsFree, isFalse);
+    },
+  );
+
+  test(
     'Android uses call audio only while the headset mic is active',
     () async {
       await controller.updateSettings(

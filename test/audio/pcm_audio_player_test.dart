@@ -3,6 +3,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:home_chat/audio/pcm_audio_player.dart';
 
 class _FakePcmBackend implements PcmSoundBackend {
+  final pauses = <bool>[];
+
+  @override
+  Future<void> setPaused(bool paused) async => pauses.add(paused);
+
   int setupCalls = 0;
   int releaseCalls = 0;
   bool? lastVoiceCommunication;
@@ -36,6 +41,38 @@ class _FakePcmBackend implements PcmSoundBackend {
 }
 
 void main() {
+  test(
+    'navigation pause preserves queued audio past the drain timeout',
+    () async {
+      final backend = _FakePcmBackend();
+      final player = FlutterPcmAudioPlayer(
+        backend: backend,
+        hardwareTailBuffer: Duration.zero,
+      );
+      await player.enqueue(Uint8List(24));
+      final finish = player.finishStream();
+      await player.setPaused(true);
+      await Future<void>.delayed(const Duration(milliseconds: 420));
+      expect(player.isPlaying, isTrue);
+      expect(backend.releaseCalls, 0);
+      await player.setPaused(false);
+      backend.onDrained?.call();
+      await finish;
+      expect(backend.pauses, [true, false]);
+      expect(backend.releaseCalls, 1);
+    },
+  );
+
+  test('a call cancels playback even during navigation', () async {
+    final player = FlutterPcmAudioPlayer(backend: _FakePcmBackend());
+    await player.enqueue(Uint8List(24));
+    await player.setPaused(true);
+    final finish = player.finishStream();
+    await player.stop();
+    await finish.timeout(const Duration(seconds: 1));
+    expect(player.isPlaying, isFalse);
+  });
+
   test(
     'finishStream completes cleanly when onDrained fires before finishStream',
     () async {
