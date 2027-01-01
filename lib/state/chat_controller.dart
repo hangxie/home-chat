@@ -40,6 +40,7 @@ class _ActiveTurn {
     required this.cancelToken,
     required this.summaryAtStart,
     required this.startedAt,
+    required this.voicePlayback,
     this.userContent = '',
     this.recordedBytes,
     this.releasedAt,
@@ -48,6 +49,8 @@ class _ActiveTurn {
   final CancelToken cancelToken;
   final String summaryAtStart;
   final Stopwatch startedAt;
+  final bool voicePlayback;
+  Future<void>? stoppingCapture;
   final int? recordedBytes;
   final DateTime? releasedAt;
 
@@ -85,6 +88,8 @@ class ChatController extends ChangeNotifier {
   final AudioCapture _audioCapture;
   final PcmPlayback _pcmPlayer;
   final WakeLockService _wakeLock;
+  bool _toggling = false;
+  int _micGeneration = 0;
   final VadDetector _vad;
 
   AppSettings _settings = const AppSettings();
@@ -136,6 +141,8 @@ class ChatController extends ChangeNotifier {
   bool get isCompacting => _compacting;
 
   bool get isHandsFree => _isHandsFree;
+  bool get waitingForReply =>
+      _isHandsFree && !_micActive && _activeTurn != null;
   bool get isRecording => _isManualRecording || _isAutoRecording;
   bool get isAutoRecording => _isAutoRecording;
   bool get isTurnActive => _activeTurn != null;
@@ -308,16 +315,18 @@ class ChatController extends ChangeNotifier {
     _isManualRecording = false;
     _utteranceChunks.clear();
     _utteranceStartedAt = null;
-    if (!_isHandsFree) {
-      _meterLevel = 0;
-      await _stopMicStream();
-    }
-    notifyListeners();
-
     final durationSec = startedAt == null
         ? 0.0
         : DateTime.now().difference(startedAt).inMilliseconds / 1000.0;
-    if (durationSec < AppConstants.minPushToTalkSeconds || chunks.isEmpty) {
+    final valid =
+        durationSec >= AppConstants.minPushToTalkSeconds && chunks.isNotEmpty;
+    if (!_isHandsFree) _meterLevel = 0;
+    notifyListeners();
+    if (!_isHandsFree) {
+      await _stopMicStream(keepBluetooth: valid);
+    }
+
+    if (!valid) {
       _setStatus('Too short; hold while speaking.');
       return;
     }
@@ -327,14 +336,33 @@ class ChatController extends ChangeNotifier {
       sampleRate: AppConstants.sttSampleRate,
     );
     if (id != _utteranceId) return;
-    unawaited(_runTurn(wavBytes: wavBytes, releasedAt: DateTime.now()));
+    try {
+      await _runTurn(wavBytes: wavBytes, releasedAt: DateTime.now());
+    } finally {
+      if (id == _utteranceId) await _audioCapture.releaseBluetooth();
+    }
   }
 
   /// Toggle Hands-Free mode with adaptive VAD, 0.3s preroll, and screen wake-lock.
   Future<void> toggleHandsFree() async {
+    if (_toggling || _talkPressed || _startingManualRecording) return;
+    _toggling = true;
+    try {
+      await _toggleHandsFree();
+    } finally {
+      _toggling = false;
+    }
+  }
+
+  Future<void> _toggleHandsFree() async {
     if (!_isHandsFree) {
-      final ok = await _ensureMicStream();
-      if (!ok) return;
+      // Starting a recorder releases a held Bluetooth route. If a reply is
+      // in flight, let its player drain before opening the hands-free mic.
+      final ready =
+          (_activeTurn != null &&
+              defaultTargetPlatform == TargetPlatform.android) ||
+          await _ensureMicStream(handsFree: true);
+      if (!ready) return;
       _isHandsFree = true;
       _vad.resetAll();
       await _wakeLock.setEnabled(true);
@@ -342,14 +370,21 @@ class ChatController extends ChangeNotifier {
       notifyListeners();
     } else {
       _isHandsFree = false;
+      _micGeneration++;
       _isAutoRecording = false;
       _utteranceChunks.clear();
       _vad.resetAll();
       _meterLevel = 0;
-      await _wakeLock.setEnabled(false);
-      if (!_isManualRecording) {
-        await _stopMicStream();
+      final turn = _activeTurn;
+      if (!_isManualRecording && _micActive) {
+        // Stop capture immediately, but keep the current reply on its route.
+        final stopping = _stopMicStream(
+          keepBluetooth: turn?.voicePlayback ?? false,
+        );
+        turn?.stoppingCapture = stopping;
+        await stopping;
       }
+      await _wakeLock.setEnabled(false);
       if (_activeTurn == null) _setIdleStatus();
       notifyListeners();
     }
@@ -373,6 +408,8 @@ class ChatController extends ChangeNotifier {
     await _pcmPlayer.stop();
     if (turn != null && _activeTurn == turn) {
       _finishTurn(turn, interrupted: true);
+      await turn.stoppingCapture;
+      await _audioCapture.releaseBluetooth();
     }
     if (resumeHandsFree && _isHandsFree && !_isManualRecording) {
       await _resumeHandsFreeMic();
@@ -391,8 +428,9 @@ class ChatController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<bool> _ensureMicStream() async {
+  Future<bool> _ensureMicStream({bool handsFree = false}) async {
     if (_micActive) return true;
+    final generation = _micGeneration;
     try {
       final useVoiceComm = _settings.handsFreeBargeIn;
       await _audioSession.ensureConfigured(voiceCommunication: useVoiceComm);
@@ -401,10 +439,16 @@ class ChatController extends ChangeNotifier {
         _setStatus('Microphone permission denied.');
         return false;
       }
+      if (generation != _micGeneration) return false;
       final stream = await _audioCapture.startPcmStream(
         sampleRate: AppConstants.sttSampleRate,
+        handsFree: handsFree || _isHandsFree,
         voiceCommunication: useVoiceComm,
       );
+      if (generation != _micGeneration) {
+        await _audioCapture.stop();
+        return false;
+      }
       _micActive = true;
       _micSub = stream.listen(
         _onMicData,
@@ -448,14 +492,14 @@ class ChatController extends ChangeNotifier {
     }
   }
 
-  Future<void> _stopMicStream() async {
+  Future<void> _stopMicStream({bool keepBluetooth = false}) async {
     if (!_micActive && _micSub == null) return;
     _micActive = false;
     final sub = _micSub;
     _micSub = null;
     await sub?.cancel();
     try {
-      await _audioCapture.stop();
+      await _audioCapture.stop(keepBluetooth: keepBluetooth);
     } catch (_) {
       // Ignore stop errors if recorder already stopped.
     }
@@ -566,12 +610,6 @@ class ChatController extends ChangeNotifier {
           sampleRate: AppConstants.sttSampleRate,
         );
         if (id == _utteranceId) {
-          // Pause mic in echo-safe half-duplex mode before playback starts so
-          // loudspeaker output cannot trigger self-interruption loops.
-          if (!_settings.handsFreeBargeIn) {
-            _meterLevel = 0;
-            unawaited(_stopMicStream());
-          }
           unawaited(_runTurn(wavBytes: wavBytes, releasedAt: DateTime.now()));
         }
       } else {
@@ -598,20 +636,20 @@ class ChatController extends ChangeNotifier {
     }
   }
 
+  // Android Auto can project media to a silent remote submix. Keep Bluetooth
+  // replies on the same communication output as the completed recording.
+  bool get _voicePlayback => defaultTargetPlatform == TargetPlatform.android
+      ? _audioCapture.holdingBluetooth ||
+            (_micActive && _audioCapture.usesCommunicationRoute)
+      : _settings.handsFreeBargeIn;
+
   Future<void> _runTurn({
     Uint8List? wavBytes,
     DateTime? releasedAt,
     String? typedText,
   }) async {
+    final generation = _micGeneration;
     await interrupt();
-    try {
-      await _audioSession.ensureConfigured(
-        voiceCommunication: _settings.handsFreeBargeIn,
-      );
-    } catch (_) {
-      // Non-fatal in headless tests or devices where audio session is already active.
-    }
-
     // In echo-safe half-duplex mode, pause hands-free mic during the turn so
     // TTS loudspeaker audio cannot echo back into the microphone.
     if (_isHandsFree && !_settings.handsFreeBargeIn) {
@@ -619,12 +657,27 @@ class ChatController extends ChangeNotifier {
       await _stopMicStream();
     }
 
+    // Standalone media acquires fresh focus at the first audio packet.
+    if (defaultTargetPlatform != TargetPlatform.android ||
+        _micActive ||
+        _audioCapture.holdingBluetooth) {
+      try {
+        await _audioSession.ensureConfigured(
+          voiceCommunication: _voicePlayback,
+        );
+      } catch (_) {
+        // Preserve an active capture session if reconfiguration is unavailable.
+      }
+    }
+
+    if (generation != _micGeneration) return;
     final cancelToken = CancelToken();
     final stopwatch = Stopwatch()..start();
     final turn = _ActiveTurn(
       cancelToken: cancelToken,
       summaryAtStart: _summary,
       startedAt: stopwatch,
+      voicePlayback: _voicePlayback,
       userContent: typedText ?? '',
       recordedBytes: wavBytes?.length,
       releasedAt: releasedAt,
@@ -809,17 +862,22 @@ class ChatController extends ChangeNotifier {
     } catch (e) {
       if (!turn.cancelled && _activeTurn == turn) {
         _setStatus('Error: $e');
-        await interrupt();
+        await interrupt(resumeHandsFree: !_micActive);
       }
     } finally {
-      // Resume hands-free listening after a brief room-echo cooldown when this turn ends.
+      if (turn.stoppingCapture != null && !turn.cancelled) {
+        await turn.stoppingCapture;
+        await _audioCapture.releaseBluetooth();
+      }
+      // Also start a hands-free mic requested during a push-to-talk reply.
       if (_isHandsFree &&
-          !_settings.handsFreeBargeIn &&
+          !_micActive &&
+          !turn.cancelled &&
           _activeTurn == null &&
           !_isManualRecording) {
         await Future<void>.delayed(const Duration(milliseconds: 250));
         if (_isHandsFree &&
-            !_settings.handsFreeBargeIn &&
+            !_micActive &&
             _activeTurn == null &&
             !_isManualRecording) {
           await _resumeHandsFreeMic();
@@ -855,13 +913,20 @@ class ChatController extends ChangeNotifier {
           resolvedRefAudio: resolvedRefAudio,
         )) {
           if (turn.cancelled || _activeTurn != turn) return;
+          if (turn.audioBytes == 0 &&
+              defaultTargetPlatform == TargetPlatform.android &&
+              !_micActive &&
+              !turn.voicePlayback) {
+            await _audioSession.ensureConfigured(renewFocus: true);
+            if (turn.cancelled || _activeTurn != turn) return;
+          }
           onFirstAudio();
           turn.audioBytes += audio.pcmBytes.length;
           _setStatus('Speaking · chunk ${index + 1}');
           await _pcmPlayer.enqueue(
             audio.pcmBytes,
             sampleRate: audio.sampleRate,
-            voiceCommunication: _settings.handsFreeBargeIn,
+            voiceCommunication: turn.voicePlayback,
           );
         }
         index++;

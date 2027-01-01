@@ -30,11 +30,20 @@ class _InMemoryTokenStorage implements TokenStorage {
 }
 
 class _FakeAudioSession implements AudioSessionConfigurator {
+  final requests = <(bool, bool)>[];
   @override
-  Future<void> ensureConfigured({bool voiceCommunication = false}) async {}
+  Future<void> ensureConfigured({
+    bool voiceCommunication = false,
+    bool renewFocus = false,
+  }) async {
+    requests.add((voiceCommunication, renewFocus));
+  }
 }
 
 class _FakeAudioCapture implements AudioCapture {
+  @override
+  bool get usesCommunicationRoute => true;
+
   StreamController<Uint8List>? _controller;
   Completer<bool>? permissionGate;
   int startCount = 0;
@@ -48,6 +57,7 @@ class _FakeAudioCapture implements AudioCapture {
 
   @override
   Future<Stream<Uint8List>> startPcmStream({
+    bool handsFree = false,
     int sampleRate = 16000,
     bool voiceCommunication = false,
   }) async {
@@ -67,7 +77,17 @@ class _FakeAudioCapture implements AudioCapture {
   }
 
   @override
-  Future<void> stop() async {
+  bool holdingBluetooth = false;
+  bool bluetooth = false;
+
+  @override
+  Future<void> releaseBluetooth() async {
+    holdingBluetooth = false;
+  }
+
+  @override
+  Future<void> stop({bool keepBluetooth = false}) async {
+    holdingBluetooth = bluetooth && keepBluetooth;
     stopCount++;
     await _controller?.close();
     _controller = null;
@@ -78,6 +98,9 @@ class _FakeAudioCapture implements AudioCapture {
 }
 
 class _FakePcmPlayer implements PcmPlayback {
+  final voiceRoutes = <bool>[];
+  final firstChunk = Completer<void>();
+  Completer<void>? playbackGate;
   final List<Uint8List> playedChunks = [];
   int stopCount = 0;
   bool _playing = false;
@@ -92,7 +115,10 @@ class _FakePcmPlayer implements PcmPlayback {
     bool voiceCommunication = false,
   }) async {
     _playing = true;
+    voiceRoutes.add(voiceCommunication);
     playedChunks.add(pcmBytes);
+    if (!firstChunk.isCompleted) firstChunk.complete();
+    await playbackGate?.future;
   }
 
   @override
@@ -124,6 +150,7 @@ void main() {
   late HttpTransport transport;
   late _FakeAudioCapture capture;
   late _FakePcmPlayer player;
+  late _FakeAudioSession session;
   late _FakeWakeLock wakeLock;
   late ChatController controller;
 
@@ -283,6 +310,7 @@ void main() {
     transport = HttpTransport();
     capture = _FakeAudioCapture();
     player = _FakePcmPlayer();
+    session = _FakeAudioSession();
     wakeLock = _FakeWakeLock();
 
     controller = ChatController(
@@ -290,7 +318,7 @@ void main() {
       sttService: SttService(transport),
       llmService: LlmService(transport),
       ttsService: TtsService(transport),
-      audioSession: _FakeAudioSession(),
+      audioSession: session,
       audioCapture: capture,
       pcmPlayer: player,
       wakeLock: wakeLock,
@@ -388,6 +416,82 @@ void main() {
     },
   );
 
+  test(
+    'push-to-talk renews media focus once after closing the call route',
+    () async {
+      await controller.updateSettings(
+        controller.settings.copyWith(handsFreeBargeIn: true),
+      );
+      await controller.pressTalk();
+      capture.emitPcm(Uint8List(12800));
+      await Future<void>.delayed(const Duration(milliseconds: 340));
+      await controller.releaseTalk();
+      expect(capture.stopCount, 1);
+      for (var i = 0; i < 100 && controller.history.isEmpty; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(session.requests, [(true, false), (false, true)]);
+      expect(player.voiceRoutes, [false, false]);
+      expect(capture.startCount, 1);
+    },
+  );
+
+  test('Bluetooth push-to-talk stops the mic and retains voice playback for the whole reply', () async {
+    capture.bluetooth = true;
+    await controller.pressTalk();
+    capture.emitPcm(Uint8List(12800));
+    await Future<void>.delayed(const Duration(milliseconds: 340));
+    await controller.releaseTalk();
+    expect(capture.stopCount, 1);
+    expect(capture.startCount, 1);
+    expect(player.voiceRoutes, [true, true]);
+    expect(session.requests.last, (true, false));
+    expect(capture.holdingBluetooth, isFalse);
+  });
+
+  test('enabling hands-free waits for the Bluetooth reply to drain', () async {
+    capture.bluetooth = true;
+    await controller.updateSettings(
+      controller.settings.copyWith(handsFreeBargeIn: true),
+    );
+    await controller.pressTalk();
+    capture.emitPcm(Uint8List(12800));
+    await Future<void>.delayed(const Duration(milliseconds: 340));
+    player.playbackGate = Completer<void>();
+    final reply = controller.releaseTalk();
+    await player.firstChunk.future.timeout(const Duration(seconds: 2));
+    await controller.toggleHandsFree();
+    expect(controller.waitingForReply, isTrue);
+    expect(capture.holdingBluetooth, isTrue);
+    expect(capture.startCount, 1);
+    player.playbackGate!.complete();
+    await reply;
+    expect(player.voiceRoutes, [true, true]);
+    expect(capture.startCount, 2);
+    expect(controller.waitingForReply, isFalse);
+    expect(controller.isHandsFree, isTrue);
+  });
+
+  test('disabling hands-free stops capture but keeps Bluetooth until playback ends', () async {
+    capture.bluetooth = true;
+    await controller.updateSettings(
+      controller.settings.copyWith(handsFreeBargeIn: true),
+    );
+    await controller.toggleHandsFree();
+    player.playbackGate = Completer<void>();
+    final reply = controller.sendText('Hello');
+    await player.firstChunk.future.timeout(const Duration(seconds: 2));
+    await controller.toggleHandsFree();
+    expect(controller.isHandsFree, isFalse);
+    expect(capture.stopCount, 1);
+    expect(capture.holdingBluetooth, isTrue);
+    player.playbackGate!.complete();
+    await reply;
+    expect(player.voiceRoutes, [true, true]);
+    expect(capture.holdingBluetooth, isFalse);
+    expect(capture.startCount, 1);
+  });
+
   test('pressTalk does not stick recording when pointer cancels during permission dialog', () async {
     capture.permissionGate = Completer<bool>();
     final pressFuture = controller.pressTalk();
@@ -422,6 +526,22 @@ void main() {
     await controller.refreshLlmModels(silent: true);
     expect(controller.settings.llmModel, 'served-qwen-model');
   });
+
+  test(
+    'Android uses call audio only while the headset mic is active',
+    () async {
+      await controller.updateSettings(
+        controller.settings.copyWith(handsFreeBargeIn: true),
+      );
+      await controller.sendText('Hello');
+      expect(player.voiceRoutes, [false, false]);
+
+      player.voiceRoutes.clear();
+      await controller.toggleHandsFree();
+      await controller.sendText('Hello');
+      expect(player.voiceRoutes, [true, true]);
+    },
+  );
 
   test(
     'half-duplex hands-free pauses mic during turn and resumes cleanly after',

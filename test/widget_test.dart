@@ -30,10 +30,16 @@ class _MemTokens implements TokenStorage {
 
 class _NoopSession implements AudioSessionConfigurator {
   @override
-  Future<void> ensureConfigured({bool voiceCommunication = false}) async {}
+  Future<void> ensureConfigured({
+    bool voiceCommunication = false,
+    bool renewFocus = false,
+  }) async {}
 }
 
 class _NoopCapture implements AudioCapture {
+  @override
+  bool get usesCommunicationRoute => false;
+
   StreamController<Uint8List>? _controller;
 
   @override
@@ -44,6 +50,7 @@ class _NoopCapture implements AudioCapture {
 
   @override
   Future<Stream<Uint8List>> startPcmStream({
+    bool handsFree = false,
     int sampleRate = 16000,
     bool voiceCommunication = false,
   }) async {
@@ -52,7 +59,17 @@ class _NoopCapture implements AudioCapture {
   }
 
   @override
-  Future<void> stop() async {
+  bool holdingBluetooth = false;
+  bool bluetooth = false;
+
+  @override
+  Future<void> releaseBluetooth() async {
+    holdingBluetooth = false;
+  }
+
+  @override
+  Future<void> stop({bool keepBluetooth = false}) async {
+    holdingBluetooth = bluetooth && keepBluetooth;
     await _controller?.close();
     _controller = null;
   }
