@@ -8,7 +8,13 @@ Keep `main` open to ordinary merges. Fix bugs found during testing in separate o
 
 Before each candidate, merge the latest `origin/main` into the release branch with `git fetch origin && git merge origin/main`. Include the fixes, rerun the relevant checks and record the new candidate separately.
 
-## Build a candidate, test it, then release
+## Server container image
+
+For a server release, set `Version` in [config.go](../server/internal/config/config.go) to the approved `X.Y.Z` in the release PR. The [image workflow](../.github/workflows/server-image.yml) builds the Linux amd64 image and checks FFmpeg, health, metrics and the embedded web client on server PRs.
+
+After the release PR merges and publication is approved, tag the tested commit on `main` as `server-vX.Y.Z` and push that tag. The workflow publishes the tested image as `ghcr.io/hangxie/home-chat/vchat:X.Y.Z` only when the version returned by `/health` matches the tag. Mobile tags do not publish server images.
+
+## Build a mobile candidate, test it, then release
 
 Run each block in Bash, including the surrounding parentheses. They isolate failures and shell options from your terminal. Stop on any failed block. Supply required variables in the same invocation.
 
