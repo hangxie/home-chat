@@ -326,6 +326,8 @@ keep-alive pool (`MaxIdleConnsPerHost`, TLS reuse) and per-turn `context.Context
 Backend URLs and Bearer tokens (`VCHAT_{STT,LLM,TTS}_URL`, `VCHAT_{STT,LLM,TTS}_TOKEN`) exist only
 in server configuration.
 
+LLM and TTS streams share an SSE reader. It accepts LF, CRLF and CR line endings, strips one initial UTF-8 byte order mark and joins multiline data fields. Each line and each assembled event payload is limited to 4 MiB. A blank line completes an event. The reader discards any unfinished event at EOF.
+
 ### 4.1 Speech-to-Text (STT)
 - Calls `POST {stt_url}/audio/transcriptions` (`multipart/form-data`, `response_format=verbose_json`).
 - **Uplink audio format**:
@@ -338,6 +340,7 @@ in server configuration.
   - `server/` inspects container magic bytes to set the filename/MIME forwarded to Whisper/vLLM-Omni.
 
 ### 4.2 Large Language Model (LLM)
+- Each nonempty SSE event must contain one JSON object or the final `[DONE]` marker. The server reports an error for malformed events or a stream that ends without a blank line after `[DONE]`.
 - Calls `POST {llm_url}/chat/completions` (`stream: true` for turns, `stream: false` for compaction)
   and `GET {llm_url}/models` for model discovery. The fallback model is cached for one minute. After a discovery error, the server uses the last known model for 10 seconds before retrying. With no cached model, the next turn retries immediately.
 - **`chat_template_kwargs.enable_thinking: false`**: Suppresses reasoning tokens on hybrid thinking
@@ -361,8 +364,15 @@ in server configuration.
 
 ### 4.3 Text-to-Speech (TTS) & Opus Transcoding
 - Calls `GET {tts_url}/audio/voices` and `POST {tts_url}/audio/speech` with
-  `response_format: "pcm"`, `stream_format: "sse"`, retrying HTTP `429`/`503` every `300 ms` up to
+  `response_format: "pcm"`, retrying HTTP `429`/`503` every `300 ms` up to
   `20 s` (aborted immediately on `ctx.Done()`).
+- **Speed (0.25×–2×)**
+  - **Validation.** Omitting speed or sending zero selects 1×. The server rejects nonzero values outside 0.25×–2× at turn start and treats 0.999 through 1.001 as 1×.
+  - **Streaming.** HomeChat requests normal-speed SSE. For adjusted speeds, FFmpeg applies the pitch-preserving `atempo` filter before PCM delivery or Opus encoding.
+  - **Without FFmpeg.** Playback at 1× still uses SSE. Other speeds use `speed` and `stream: false` without `stream_format`. Waiting for each sentence chunk can delay playback.
+  - **Raw PCM.** The fallback requires `audio/pcm`. An empty PCM body skips the silent chunk.
+- **Sample rate**: The server uses `X-Audio-Sample-Rate`, then the media type’s `rate` parameter, then 24 kHz. An SSE delta’s `sample_rate` takes precedence before playback starts. Once audio starts, the rate must stay constant within the sentence chunk.
+- **Audio metadata**: Both paths require mono PCM. The server rejects non-mono channel counts in headers, media type parameters or audio deltas. It reads SSE `sample_rate` and `channels` as JSON integers only on `speech.audio.delta` events.
 - **Sentence chunking (`TextChunker`)**: Splits streamed LLM text on CJK/newline hard stops
   (`。！？；…\n`), ASCII sentence stops (`.!?;`) followed by whitespace (preserving decimals like
   `3.14`), and pause punctuation (`，,、：:`) after `12` chars on the first chunk (fast
@@ -372,7 +382,7 @@ in server configuration.
   - **Server Voice** (default): `"voice": "<selected>"`.
   - **Voice Reference (zero-shot cloning)**: omits `voice`, sends `"ref_audio"`, optional
     `"ref_text"`, and optional `"x_vector_only_mode": true`. Supply a base64 data URI with a recognized audio container and at most 8 MiB of decoded audio. The server detects the container from the bytes and normalizes the MIME type and base64 encoding. Remote URLs and file paths are rejected. To reuse the previous clip on the same WebSocket, omit `ref_audio` and set `reuse_ref_audio` to true. A turn without either field clears the cached clip. Resend the clip after reconnecting. Each WebSocket message must fit within `max_upload_bytes`, including encoding and headers.
-  - Optional overrides (`speed`, `instructions`, `seed`, `task_type`) are forwarded only when
+  - Optional overrides (`instructions`, `seed`, `task_type`) are forwarded only when
     explicitly configured.
 - **Server-side PCM → Opus transcoding**:
   - vLLM-Omni only streams `pcm` and `wav` (`vllm-omni#2461` closed streamed Opus as not planned).

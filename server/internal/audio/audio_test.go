@@ -2,11 +2,11 @@ package audio
 
 import (
 	"bytes"
-	"context"
 	"errors"
-	"os/exec"
+	"io"
+	"math"
 	"testing"
-	"time"
+	"testing/iotest"
 )
 
 func TestDetectFormat(t *testing.T) {
@@ -38,61 +38,43 @@ func TestDetectFormat(t *testing.T) {
 	}
 }
 
-func TestOpusStreamProducesOggPages(t *testing.T) {
-	ffmpegPath, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		t.Skip("ffmpeg not installed in PATH")
-	}
-
-	var pages [][]byte
-	stream, err := StartOpusStream(context.Background(), ffmpegPath, 24000, func(page []byte) error {
-		pages = append(pages, append([]byte(nil), page...))
+func TestReadPCM(t *testing.T) {
+	want := []byte{1, 2, 3, 4, 5, 6}
+	var got bytes.Buffer
+	deliver := func(b []byte) error {
+		if len(b)%2 != 0 {
+			t.Fatal("split PCM sample")
+		}
+		got.Write(b)
 		return nil
-	})
-	if err != nil {
-		t.Fatalf("StartOpusStream: %v", err)
 	}
-
-	// Feed 0.5 seconds of 24 kHz 16-bit mono PCM (24,000 bytes) in 4 chunks.
-	pcm := make([]byte, 6000)
-	for range 4 {
-		if err := stream.Write(pcm); err != nil {
-			t.Fatalf("Write: %v", err)
-		}
+	if err := ReadPCM(iotest.OneByteReader(bytes.NewReader(want)), deliver); err != nil || !bytes.Equal(got.Bytes(), want) {
+		t.Fatalf("got %v, error %v", got.Bytes(), err)
 	}
-	if err := stream.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	if err := ReadPCM(bytes.NewReader(nil), deliver); err != nil {
+		t.Fatal(err)
 	}
-
-	if len(pages) < 3 {
-		t.Fatalf("expected multiple streamed Ogg pages, got %d", len(pages))
+	if ReadPCM(bytes.NewReader(want[:3]), deliver) == nil {
+		t.Fatal("accepted truncated PCM")
 	}
-	var all bytes.Buffer
-	for i, p := range pages {
-		if !bytes.HasPrefix(p, []byte("OggS")) {
-			t.Fatalf("page %d missing OggS magic", i)
-		}
-		all.Write(p)
-	}
-	if !bytes.Contains(all.Bytes(), []byte("OpusHead")) {
-		t.Fatalf("encoded Ogg stream missing OpusHead")
+	if err := ReadPCM(stalledReader{}, deliver); !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("stalled reader: %v", err)
 	}
 }
 
-func TestOpusConsumerFailure(t *testing.T) {
-	path, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		t.Skip("ffmpeg unavailable")
+type stalledReader struct{}
+
+func (stalledReader) Read([]byte) (int, error) { return 0, nil }
+
+func TestNormalizeSpeed(t *testing.T) {
+	for _, v := range []float64{math.NaN(), 0.24, 2.01} {
+		if _, err := NormalizeSpeed(v); err == nil {
+			t.Errorf("accepted %g", v)
+		}
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	stopped := errors.New("consumer stopped")
-	stream, err := StartOpusStream(ctx, path, 24000, func([]byte) error { return stopped })
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = stream.Write(make([]byte, 8<<20))
-	if err := stream.Close(); err != stopped || ctx.Err() != nil {
-		t.Fatalf("close %v, context %v", err, ctx.Err())
+	for _, v := range []float64{0, 0.999, 0.99999, 1, 1.0000001, 1.001} {
+		if got, err := NormalizeSpeed(v); err != nil || got != 1 {
+			t.Errorf("%g: %g %v", v, got, err)
+		}
 	}
 }

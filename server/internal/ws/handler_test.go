@@ -2,6 +2,7 @@ package ws
 
 import (
 	"context"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -195,6 +196,36 @@ func TestShutdownDrainsActiveTurn(t *testing.T) {
 		}
 		if err := <-done; err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestInvalidSpeedRejectedAtTurnStart(t *testing.T) {
+	server := httptest.NewServer(NewHandler(config.Config{}, nil))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	for _, v := range []float64{-1, 0.1, 2.1} {
+		msg := map[string]any{"type": "turn.start", "turn_id": 1, "expect_audio": true, "tts": map[string]any{"speed": v}}
+		if err := wsjson.Write(ctx, conn, msg); err != nil {
+			t.Fatal(err)
+		}
+		// A deferred check would let the pong arrive first while waiting for audio.
+		if err := wsjson.Write(ctx, conn, ClientMessage{Type: "ping"}); err != nil {
+			t.Fatal(err)
+		}
+		var event map[string]any
+		if err := wsjson.Read(ctx, conn, &event); err != nil || event["type"] != "error" || event["stage"] != "protocol" || !strings.Contains(fmt.Sprint(event["message"]), "speed") {
+			t.Fatalf("speed %g: %v %v", v, event, err)
+		}
+		var pong map[string]any
+		if err := wsjson.Read(ctx, conn, &pong); err != nil || pong["type"] != "pong" {
+			t.Fatalf("expected pong, got %v %v", pong, err)
 		}
 	}
 }

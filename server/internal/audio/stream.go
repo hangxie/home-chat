@@ -12,10 +12,8 @@ import (
 	"sync"
 )
 
-// OpusStream encodes streaming 16-bit LE mono PCM into low-latency whole Ogg Opus
-// pages (~50 ms page latency at 32 kbps) via an ffmpeg subprocess, keeping the Go
-// binary pure-Go (CGO_ENABLED=0).
-type OpusStream struct {
+// Stream processes mono PCM through FFmpeg, optionally adjusting tempo and encoding Opus.
+type Stream struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	stderr bytes.Buffer
@@ -26,17 +24,27 @@ type OpusStream struct {
 	closeErr error
 }
 
-// StartOpusStream launches a streaming PCM -> Ogg Opus encoder and invokes onPage
-// for each complete Ogg page emitted.
-func StartOpusStream(
-	ctx context.Context,
-	ffmpegPath string,
-	sampleRate int,
-	onPage func(page []byte) error,
-) (*OpusStream, error) {
+// StreamOptions describes the input PCM and requested output.
+type StreamOptions struct {
+	SampleRate int
+	Speed      float64
+	Opus       bool
+}
+
+// StartStream emits complete Ogg pages or sample-aligned PCM as audio arrives.
+// The callback must consume or copy each slice before returning.
+func StartStream(ctx context.Context, ffmpegPath string, opts StreamOptions, emit func([]byte) error) (*Stream, error) {
 	if ffmpegPath == "" {
-		return nil, errors.New("ffmpeg is not available for Opus encoding")
+		return nil, errors.New("ffmpeg is not available")
 	}
+	if emit == nil {
+		return nil, errors.New("missing audio callback")
+	}
+	speed, err := NormalizeSpeed(opts.Speed)
+	if err != nil {
+		return nil, err
+	}
+	sampleRate := opts.SampleRate
 	if sampleRate <= 0 {
 		sampleRate = 24000
 	}
@@ -47,29 +55,40 @@ func StartOpusStream(
 		"-f", "s16le",
 		"-ar", strconv.Itoa(sampleRate),
 		"-ac", "1",
+		"-probesize", "32", "-analyzeduration", "1",
 		"-i", "pipe:0",
-		"-c:a", "libopus",
-		"-b:a", "32k",
-		"-application", "voip",
-		"-frame_duration", "20",
-		"-page_duration", "50000",
-		"-flush_packets", "1",
-		"-f", "ogg",
-		"pipe:1",
 	}
+	if speed != 1 {
+		// Each atempo filter supports a minimum factor of 0.5.
+		filter := ""
+		if speed < 0.5 {
+			filter = "atempo=0.5,"
+			speed *= 2
+		}
+		args = append(args, "-af", filter+"atempo="+strconv.FormatFloat(speed, 'f', -1, 64))
+	}
+	read := ReadPCM
+	format := "s16le"
+	if opts.Opus {
+		read = readOggPages
+		format = "ogg"
+		args = append(args, "-c:a", "libopus", "-b:a", "32k", "-application", "voip",
+			"-frame_duration", "20", "-page_duration", "50000")
+	}
+	args = append(args, "-flush_packets", "1", "-f", format, "pipe:1")
 	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, fmt.Errorf("opus stdin pipe: %w", err)
+		return nil, fmt.Errorf("ffmpeg stdin pipe: %w", err)
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
-		return nil, fmt.Errorf("opus stdout pipe: %w", err)
+		return nil, fmt.Errorf("ffmpeg stdout pipe: %w", err)
 	}
 
-	s := &OpusStream{
+	s := &Stream{
 		cmd:    cmd,
 		stdin:  stdin,
 		doneCh: make(chan error, 1),
@@ -78,48 +97,59 @@ func StartOpusStream(
 
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
-		return nil, fmt.Errorf("start ffmpeg opus encoder: %w", err)
+		return nil, fmt.Errorf("start ffmpeg audio processor: %w", err)
 	}
 
 	go func() {
-		readErr := readOggPages(stdout, onPage)
+		readErr := read(stdout, emit)
 		if readErr != nil {
-			// The page consumer stopped. Unblock both pipes before waiting.
+			// The audio consumer stopped. Unblock both pipes before waiting.
 			_ = stdout.Close()
 			_ = cmd.Process.Kill()
 		}
 		waitErr := cmd.Wait()
+		if err := ctx.Err(); err != nil {
+			s.doneCh <- err
+			return
+		}
 		if readErr != nil {
 			s.doneCh <- readErr
 			return
 		}
-		if waitErr != nil && ctx.Err() == nil {
+		if waitErr != nil {
 			msg := bytes.TrimSpace(s.stderr.Bytes())
 			if len(msg) > 0 {
-				s.doneCh <- fmt.Errorf("ffmpeg opus encoder failed: %w: %s", waitErr, string(msg))
+				s.doneCh <- fmt.Errorf("ffmpeg audio processor failed: %w: %s", waitErr, string(msg))
 			} else {
-				s.doneCh <- fmt.Errorf("ffmpeg opus encoder failed: %w", waitErr)
+				s.doneCh <- fmt.Errorf("ffmpeg audio processor failed: %w", waitErr)
 			}
 			return
 		}
-		s.doneCh <- ctx.Err()
+		s.doneCh <- nil
 	}()
 
 	return s, nil
 }
 
-// Write feeds raw 16-bit LE mono PCM bytes into the encoder.
-func (s *OpusStream) Write(pcm []byte) error {
+// Write feeds raw 16-bit LE mono PCM bytes into the audio processor.
+func (s *Stream) Write(pcm []byte) error {
 	if len(pcm) == 0 {
 		return nil
 	}
 	_, err := s.stdin.Write(pcm)
-	return err
+	if err != nil {
+		// A failed processor can close stdin before the caller finishes writing.
+		if closeErr := s.Close(); closeErr != nil {
+			return fmt.Errorf("%w (stdin: %w)", closeErr, err)
+		}
+		return fmt.Errorf("write ffmpeg stdin: %w", err)
+	}
+	return nil
 }
 
-// Close flushes remaining PCM frames, waits for all trailing Ogg pages to be emitted,
+// Close flushes remaining PCM frames, waits for all trailing audio to be emitted,
 // and reaps the ffmpeg subprocess. Safe to call multiple times.
-func (s *OpusStream) Close() error {
+func (s *Stream) Close() error {
 	s.closeMu.Lock()
 	defer s.closeMu.Unlock()
 	if s.closed {

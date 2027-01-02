@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/hangxie/home-chat/server/internal/backend"
 	"github.com/hangxie/home-chat/server/internal/config"
 	"github.com/hangxie/home-chat/server/internal/observe"
+	"github.com/hangxie/home-chat/server/internal/turn"
 )
 
 func startFakeBackends(t *testing.T) *httptest.Server {
@@ -81,17 +83,23 @@ func startFakeBackends(t *testing.T) *httptest.Server {
 			flusher.Flush()
 		}
 	})
-	mux.HandleFunc("POST /v1/audio/speech", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("POST /v1/audio/speech", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["speed"] != nil || body["stream_format"] != "sse" {
+			http.Error(w, "expected normal-speed SSE", 400)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("X-Audio-Sample-Rate", "24000")
 		flusher, _ := w.(http.Flusher)
-		pcm := make([]byte, 4800) // 100 ms of 24 kHz 16-bit mono PCM
-		delta, _ := json.Marshal(map[string]string{
-			"type":  "speech.audio.delta",
-			"audio": base64.StdEncoding.EncodeToString(pcm),
+		pcm := make([]byte, 3200) // 100 ms of 16 kHz 16-bit mono PCM
+		delta, _ := json.Marshal(map[string]any{
+			"type":        "speech.audio.delta",
+			"sample_rate": 16000,
+			"channels":    1,
+			"audio":       base64.StdEncoding.EncodeToString(pcm),
 		})
-		fmt.Fprintf(w, "data: %s\n\n", delta)
-		fmt.Fprintf(w, "data: {\"type\":\"speech.audio.done\"}\n\n")
+		fmt.Fprintf(w, "event: speech.audio.delta\ndata: %s\n\n", delta)
+		fmt.Fprintf(w, "event: speech.audio.done\ndata: {\"type\":\"speech.audio.done\"}\n\n")
 		if flusher != nil {
 			flusher.Flush()
 		}
@@ -202,7 +210,7 @@ func TestWebSocketVoiceTurnPCMOpusAndCompact(t *testing.T) {
 	slog.SetDefault(logger)
 	defer slog.SetDefault(previous)
 	backends := startFakeBackends(t)
-	ffmpegPath, ffErr := exec.LookPath("ffmpeg")
+	ffmpegPath, _ := exec.LookPath("ffmpeg")
 	cfg := config.Config{
 		STTURL:        backends.URL + "/v1",
 		LLMURL:        backends.URL + "/v1",
@@ -212,7 +220,6 @@ func TestWebSocketVoiceTurnPCMOpusAndCompact(t *testing.T) {
 		ContextTokens: 16384,
 		SessionSecret: "test-secret",
 		FFmpegPath:    ffmpegPath,
-		OpusAvailable: ffErr == nil,
 	}
 	authMgr, err := auth.NewManager(cfg, nil)
 	if err != nil {
@@ -239,7 +246,7 @@ func TestWebSocketVoiceTurnPCMOpusAndCompact(t *testing.T) {
 	defer conn.CloseNow()
 
 	traces := map[uint32]string{}
-	runVoiceTurn := func(turnID uint32, codec string) (string, int, []byte) {
+	runVoiceTurn := func(turnID uint32, codec string, speed float64) (string, int, []byte) {
 		t.Helper()
 		startMsg, _ := json.Marshal(map[string]any{
 			"type":         "turn.start",
@@ -247,6 +254,7 @@ func TestWebSocketVoiceTurnPCMOpusAndCompact(t *testing.T) {
 			"expect_audio": true,
 			"audio_format": "wav",
 			"codec":        codec,
+			"tts":          map[string]any{"speed": speed},
 			"voice":        "anna",
 		})
 		if err := conn.Write(ctx, websocket.MessageText, startMsg); err != nil {
@@ -264,7 +272,7 @@ func TestWebSocketVoiceTurnPCMOpusAndCompact(t *testing.T) {
 			t.Fatalf("write audio_end: %v", err)
 		}
 
-		var gotTranscript bool
+		var gotTranscript, gotMeta bool
 		var gotUser bool
 		var reply strings.Builder
 		var audioBuf bytes.Buffer
@@ -299,6 +307,11 @@ func TestWebSocketVoiceTurnPCMOpusAndCompact(t *testing.T) {
 			}
 			traces[turnID] = id
 			switch ev["type"] {
+			case "audio_meta":
+				if ev["sample_rate"] != float64(16000) {
+					t.Fatalf("unexpected sample rate %v", ev["sample_rate"])
+				}
+				gotMeta = true
 			case "transcript":
 				gotTranscript = true
 			case "user":
@@ -308,6 +321,9 @@ func TestWebSocketVoiceTurnPCMOpusAndCompact(t *testing.T) {
 			case "error":
 				t.Fatalf("unexpected error event: %+v", ev)
 			case "done":
+				if !gotMeta {
+					t.Fatal("missing audio metadata")
+				}
 				if !gotTranscript || !gotUser {
 					t.Fatalf("missing transcript=%v or user=%v", gotTranscript, gotUser)
 				}
@@ -317,7 +333,7 @@ func TestWebSocketVoiceTurnPCMOpusAndCompact(t *testing.T) {
 	}
 
 	// 1. PCM turn
-	reply, frames, pcmData := runVoiceTurn(1, "pcm")
+	reply, frames, pcmData := runVoiceTurn(1, "pcm", 0)
 	if reply != "Hello back! How can I help?" {
 		t.Fatalf("pcm reply = %q", reply)
 	}
@@ -326,8 +342,8 @@ func TestWebSocketVoiceTurnPCMOpusAndCompact(t *testing.T) {
 	}
 
 	// 2. Opus turn (when ffmpeg is installed)
-	if cfg.OpusAvailable {
-		reply, frames, opusData := runVoiceTurn(2, "opus")
+	if cfg.FFmpegAvailable() {
+		reply, frames, opusData := runVoiceTurn(2, "opus", 0.8)
 		if reply != "Hello back! How can I help?" {
 			t.Fatalf("opus reply = %q", reply)
 		}
@@ -336,7 +352,15 @@ func TestWebSocketVoiceTurnPCMOpusAndCompact(t *testing.T) {
 		}
 	}
 
-	// 3. Compaction over WebSocket
+	// 3. Adjusted PCM turn
+	if cfg.FFmpegAvailable() {
+		_, _, slow := runVoiceTurn(3, "pcm", 0.5)
+		if len(slow) <= len(pcmData) {
+			t.Fatalf("slowed PCM %d bytes, original %d", len(slow), len(pcmData))
+		}
+	}
+
+	// 4. Compaction over WebSocket
 	compactMsg, _ := json.Marshal(map[string]any{
 		"type":   "compact",
 		"req_id": "c-1",
@@ -491,5 +515,47 @@ func TestConfigAudienceScope(t *testing.T) {
 		if strings.Contains(w.Body.String(), "urn:zitadel:iam:org:project:id:"+aud+":aud") != (aud != "") {
 			t.Fatal(w.Body.String())
 		}
+	}
+}
+
+func TestAdjustedTurnWithoutFFmpeg(t *testing.T) {
+	backends := startFakeBackends(t)
+	var calls atomic.Int32
+	tts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["speed"] != 0.75 || body["stream"] != false || body["stream_format"] != nil {
+			t.Errorf("unexpected fallback request: %v", body)
+		}
+		w.Header().Set("Content-Type", "audio/pcm")
+		w.Header().Set("X-Audio-Sample-Rate", "16000")
+		w.Header().Set("X-Audio-Channels", "1")
+		if calls.Add(1) > 1 {
+			w.Write([]byte{1, 2})
+		}
+	}))
+	defer tts.Close()
+	cfg := config.Config{LLMURL: backends.URL + "/v1", TTSURL: tts.URL, Voice: "anna", LLMModel: "test"}
+	client := backend.NewClient(cfg)
+	defer client.CloseIdleConnections()
+	req := turn.Request{TurnID: 1, Text: "hello", Codec: "opus", TTS: turn.TTSOverrides{Speed: 0.75}}
+	var got bytes.Buffer
+	var metaCount int
+	turn.NewOrchestrator(cfg, client).RunTurn(t.Context(), req, func(event map[string]any) error {
+		if event["type"] == "error" {
+			t.Errorf("turn failed: %v", event)
+		}
+		if event["type"] == "audio_meta" {
+			metaCount++
+			if event["sample_rate"] != 16000 || event["codec"] != "pcm" || event["index"] != uint16(1) {
+				t.Errorf("metadata: %v", event)
+			}
+		}
+		return nil
+	}, func(frame turn.AudioFrame) error {
+		got.Write(frame.Data)
+		return nil
+	})
+	if calls.Load() != 2 || metaCount != 1 || !bytes.Equal(got.Bytes(), []byte{1, 2}) {
+		t.Fatalf("calls=%d metadata=%d audio=%v", calls.Load(), metaCount, got.Bytes())
 	}
 }

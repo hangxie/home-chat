@@ -56,7 +56,7 @@ func main() {
 		slog.Error("listen failed", "error", err)
 		os.Exit(1)
 	}
-	slog.Info("HomeChat listening", "address", listener.Addr(), "opus", cfg.OpusAvailable, "auth", cfg.AuthEnabled(), "log_level", cfg.LogLevel)
+	slog.Info("HomeChat listening", "address", listener.Addr(), "opus", cfg.FFmpegAvailable(), "auth", cfg.AuthEnabled(), "log_level", cfg.LogLevel)
 	if err := serve(ctx, srv, listener, handler.ShutdownWebSockets, 10*time.Second); err != nil {
 		slog.Error("server failed", "error", err)
 		os.Exit(1)

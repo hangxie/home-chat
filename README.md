@@ -27,6 +27,8 @@ export VCHAT_VOICE=anna
 make server-run
 ```
 
+The web Speed slider applies to the next turn. With FFmpeg installed, HomeChat adjusts speech speed while streaming PCM or Opus. Without FFmpeg, custom speeds use non-streaming TTS per sentence chunk.
+
 Open [the web client](http://localhost:8090/) and allow microphone access. This local example runs without authentication. See [Zitadel OIDC](docs/design.md#2-authentication-zitadel-oidc) and the [server configuration](server/internal/config/config.go) for deployment options.
 
 Hands-free keeps the microphone open to detect interruptions and filters low-frequency rumble. The meter shows microphone activity even when the detector rejects background noise.
