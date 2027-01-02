@@ -97,3 +97,25 @@ func TestInvalidSpeedBeforeTranscription(t *testing.T) {
 		}
 	}
 }
+
+type speechBackend struct {
+	Backend // Intentionally nil. synthesizeChunk should only call StreamTTS.
+	rate    int
+}
+
+func (b speechBackend) StreamTTS(_ context.Context, _ backend.TTSRequest, emit func([]byte, int) error) error {
+	return emit([]byte{1}, b.rate)
+}
+
+func TestFailedSpeechDoesNotStartPlayback(t *testing.T) {
+	for _, rate := range []int{4000, 24000, 96000} {
+		o := NewOrchestrator(config.Config{}, speechBackend{rate: rate})
+		err := o.synthesizeChunk(t.Context(), Request{}, "en", 0, "test", true, "opus", CodecOpus,
+			func() { t.Error("recorded first audio") },
+			func(map[string]any) error { t.Error("sent metadata"); return nil },
+			func(AudioFrame) error { t.Error("sent audio"); return nil })
+		if err == nil {
+			t.Errorf("accepted invalid rate or truncated sample at %d Hz", rate)
+		}
+	}
+}

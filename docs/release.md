@@ -10,7 +10,7 @@ Before each candidate, merge the latest `origin/main` into the release branch wi
 
 ## Server container image
 
-Go derives the server version from the [server module](../server/go.mod) and Git history. The [root module](../go.mod) identifies the repository so Go recognizes `server/vX.Y.Z` tags independently of mobile tags. No server version constant needs updating. The [server release workflow](../.github/workflows/server-release.yml) builds both the source and prebuilt Linux amd64 images and checks FFmpeg, health, metrics and the embedded web client on server PRs.
+Go derives the server version from the [server module](../server/go.mod) and Git history. The [root module](../go.mod) identifies the repository so Go recognizes `server/vX.Y.Z` tags independently of mobile tags. No server version constant needs updating. The [server release workflow](../.github/workflows/server-release.yml) builds both the source and prebuilt Linux amd64 images and checks health, metrics and the embedded web client on server PRs.
 
 Before the first v2 or later major release, update the [module path and internal imports](https://go.dev/ref/mod#major-version-suffixes) for the new major version (for example, `github.com/hangxie/home-chat/server/v2`). Otherwise Go ignores the new major tag and the version check blocks publication.
 

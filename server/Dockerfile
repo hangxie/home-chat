@@ -1,4 +1,4 @@
-ARG GO_VERSION=1.26
+ARG GO_VERSION=1.27.5
 ARG BINARY_SOURCE=build
 FROM golang:${GO_VERSION}-alpine AS build
 ENV GOTOOLCHAIN=local
@@ -18,7 +18,7 @@ FROM ${BINARY_SOURCE} AS binary
 
 FROM alpine:3.23
 
-RUN apk add --no-cache ca-certificates ffmpeg \
+RUN apk add --no-cache ca-certificates \
     && adduser -D -H -u 10001 home-chat
 
 COPY --from=binary /out/home-chat /usr/local/bin/home-chat

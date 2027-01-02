@@ -1,12 +1,8 @@
 package audio
 
 import (
-	"bytes"
-	"errors"
-	"io"
 	"math"
 	"testing"
-	"testing/iotest"
 )
 
 func TestDetectFormat(t *testing.T) {
@@ -37,34 +33,6 @@ func TestDetectFormat(t *testing.T) {
 		}
 	}
 }
-
-func TestReadPCM(t *testing.T) {
-	want := []byte{1, 2, 3, 4, 5, 6}
-	var got bytes.Buffer
-	deliver := func(b []byte) error {
-		if len(b)%2 != 0 {
-			t.Fatal("split PCM sample")
-		}
-		got.Write(b)
-		return nil
-	}
-	if err := ReadPCM(iotest.OneByteReader(bytes.NewReader(want)), deliver); err != nil || !bytes.Equal(got.Bytes(), want) {
-		t.Fatalf("got %v, error %v", got.Bytes(), err)
-	}
-	if err := ReadPCM(bytes.NewReader(nil), deliver); err != nil {
-		t.Fatal(err)
-	}
-	if ReadPCM(bytes.NewReader(want[:3]), deliver) == nil {
-		t.Fatal("accepted truncated PCM")
-	}
-	if err := ReadPCM(stalledReader{}, deliver); !errors.Is(err, io.ErrNoProgress) {
-		t.Fatalf("stalled reader: %v", err)
-	}
-}
-
-type stalledReader struct{}
-
-func (stalledReader) Read([]byte) (int, error) { return 0, nil }
 
 func TestNormalizeSpeed(t *testing.T) {
 	for _, v := range []float64{math.NaN(), 0.24, 2.01} {

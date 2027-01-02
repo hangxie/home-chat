@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"os"
-	"os/exec"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -77,21 +76,11 @@ type Config struct {
 	TrustProxyAuth        bool
 	InsecureCookies       bool
 
-	FFmpegPath     string
 	MaxUploadBytes int64
 }
 
-// FFmpegAvailable reports whether the configured executable was found.
-func (c Config) FFmpegAvailable() bool { return c.FFmpegPath != "" }
-
 // Load reads Config from environment variables (supporting VCHAT_* and CHAT_* aliases).
 func Load() Config {
-	ffmpegPath := envOr("VCHAT_FFMPEG_PATH", "ffmpeg")
-	resolvedFFmpeg, err := exec.LookPath(ffmpegPath)
-	if err != nil {
-		resolvedFFmpeg = ""
-	}
-
 	sessionSecret := strings.TrimSpace(os.Getenv("VCHAT_SESSION_SECRET"))
 	sessionSecretAuto := false
 	if sessionSecret == "" {
@@ -134,7 +123,6 @@ func Load() Config {
 		TrustProxyAuth:        envBool("VCHAT_TRUST_PROXY_AUTH", false),
 		InsecureCookies:       envBool("VCHAT_INSECURE_COOKIES", false),
 
-		FFmpegPath:     resolvedFFmpeg,
 		MaxUploadBytes: int64(envIntAny(32*1024*1024, "VCHAT_MAX_UPLOAD_BYTES")),
 	}
 }

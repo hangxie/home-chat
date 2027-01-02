@@ -69,9 +69,7 @@ flowchart TD
   - `internal/turn/` — Turn orchestrator: STT → LLM (future MCP tool loop) → `Chunker` → TTS →
     streaming Ogg Opus encoder, with per-turn `context.WithCancel`.
   - `internal/backend/` — Shared `http.Transport` keep-alive clients for STT, LLM, and TTS.
-  - `internal/audio/` — Streaming 24 kHz PCM → 32 kbps Ogg Opus encoder (`ffmpeg` subprocess with
-    50 ms Ogg page latency, keeping the Go binary `CGO_ENABLED=0`) and audio container detection
-    (`wav`, `webm`, `ogg`, `m4a`, `mp3`, `flac`).
+  - `internal/audio/` — Audio container detection, streaming speech tempo adjustment and Ogg Opus encoding in Go with `CGO_ENABLED=0`.
   - `web/` — Embedded static web UI (`index.html`, `app.js`, `audio_stream.js`, `mic_levels.js`, `style.css`) served
     via `embed.FS`.
 - `lib/` — Flutter mobile client:
@@ -230,7 +228,7 @@ For each valid `turn.start` and `compact` request, the server generates a new `t
 | turn_id (4 bytes) | chunk_index (2 bytes) | codec (1 byte)   | flags (1 byte)  | audio payload (N bytes)  |
 +-------------------+-----------------------+------------------+-----------------+--------------------------+
 ```
-- `codec`: `0 = pcm` (24 kHz 16-bit LE mono PCM), `1 = opus` (whole Ogg Opus pages).
+- `codec`: `0 = pcm` (16-bit LE mono PCM at the rate in `audio_meta`), `1 = opus` (whole Ogg Opus pages).
 - `flags`: bit `0` (`0x01`) = `chunk_end` (final frame of sentence `chunk_index`).
 
 #### Client → Server JSON Messages
@@ -368,11 +366,10 @@ LLM and TTS streams share an SSE reader. It accepts LF, CRLF and CR line endings
   `20 s` (aborted immediately on `ctx.Done()`).
 - **Speed (0.25×–2×)**
   - **Validation.** Omitting speed or sending zero selects 1×. The server rejects nonzero values outside 0.25×–2× at turn start and treats 0.999 through 1.001 as 1×.
-  - **Streaming.** HomeChat requests normal-speed SSE. For adjusted speeds, FFmpeg applies the pitch-preserving `atempo` filter before PCM delivery or Opus encoding.
-  - **Without FFmpeg.** Playback at 1× still uses SSE. Other speeds use `speed` and `stream: false` without `stream_format`. Waiting for each sentence chunk can delay playback.
-  - **Raw PCM.** The fallback requires `audio/pcm`. An empty PCM body skips the silent chunk.
-- **Sample rate**: The server uses `X-Audio-Sample-Rate`, then the media type’s `rate` parameter, then 24 kHz. An SSE delta’s `sample_rate` takes precedence before playback starts. Once audio starts, the rate must stay constant within the sentence chunk.
-- **Audio metadata**: Both paths require mono PCM. The server rejects non-mono channel counts in headers, media type parameters or audio deltas. It reads SSE `sample_rate` and `channels` as JSON integers only on `speech.audio.delta` events.
+  - **Streaming.** HomeChat always requests normal-speed PCM over SSE. At 1×, PCM passes through unchanged. At other speeds, the server adjusts tempo before sending PCM or encoding Opus.
+  - **Pitch preservation.** Waveform similarity overlap-add (WSOLA) aligns overlapping speech windows near the requested input position and crossfades them in 20 ms steps. Each sentence has its own buffer. Completion uses shorter crossfades to follow the remaining speech through the end of the sentence. Cancellation discards the tail.
+- **Sample rate**: The server accepts 8–192 kHz mono input for PCM playback and 8–48 kHz for Opus to avoid downsampling without an anti-aliasing filter. It uses `X-Audio-Sample-Rate`, then the `rate` media type parameter, then 24 kHz. An SSE delta’s `sample_rate` takes precedence before playback starts. Once audio starts, the rate must stay constant within the sentence chunk.
+- **Audio metadata**: Both paths require mono PCM. The server rejects non-mono channel counts in `X-Audio-Channels`, the `channels` media type parameter, or audio deltas. It reads SSE `sample_rate` and `channels` as JSON integers only on `speech.audio.delta` events.
 - **Sentence chunking (`TextChunker`)**: Splits streamed LLM text on CJK/newline hard stops
   (`。！？；…\n`), ASCII sentence stops (`.!?;`) followed by whitespace (preserving decimals like
   `3.14`), and pause punctuation (`，,、：:`) after `12` chars on the first chunk (fast
@@ -386,9 +383,8 @@ LLM and TTS streams share an SSE reader. It accepts LF, CRLF and CR line endings
     explicitly configured.
 - **Server-side PCM → Opus transcoding**:
   - vLLM-Omni only streams `pcm` and `wav` (`vllm-omni#2461` closed streamed Opus as not planned).
-  - Sending raw 24 kHz PCM over SSE base64 uses ~64 kB/s; transcoding on `server/` to **32 kbps Ogg
-    Opus** with ~50 ms Ogg page latency cuts downlink bandwidth to **~4 kB/s** (~15–20× smaller)
-    while keeping low time-to-first-audio and avoiding WAV/MP3 chunk-boundary clicks.
+  - [gopus](https://github.com/thesyncim/gopus) encodes 20 ms mono frames in VoIP mode at a target of 32 kbps. It accepts 8, 12, 16, 24 and 48 kHz natively. The server converts other input rates to 48 kHz before encoding.
+  - Each packet occupies a complete Ogg page. The first WebSocket audio frame contains both header pages and the first encoded packet. The encoder delay is recorded in OpusHead and the last page’s granule position excludes padding. The web player uses both values to stop playback at the final speech sample.
   - **Client playback**:
     - **Web**: Uses WebCodecs `AudioDecoder` + Ogg page parser (`audio_stream.js`), falling back to
       `codec: "pcm"` when `AudioDecoder` lacks Opus support.

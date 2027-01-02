@@ -1,10 +1,13 @@
 module github.com/hangxie/home-chat/server
 
-go 1.26.0
+go 1.27.4
+
+toolchain go1.27.5
 
 require (
 	github.com/coder/websocket v1.8.17
 	github.com/prometheus/client_golang v1.25.0
+	github.com/thesyncim/gopus v0.3.0
 )
 
 require (

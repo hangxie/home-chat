@@ -8,7 +8,7 @@ function opusDuration(packet) {
   return [1, 2, 2, packet[1] & 0x3f][packet[0] & 3] * OPUS_FRAME_US[packet[0] >> 3];
 }
 
-function oggPackets(bytes, carry) {
+function oggPackets(bytes, carry, onEnd) {
   const packets = [];
   let at = 0;
   while (at < bytes.length) {
@@ -34,6 +34,10 @@ function oggPackets(bytes, carry) {
         carry.length = 0;
       }
     }
+    if (onEnd && (bytes[at + 5] & 4)) {
+      const page = new DataView(bytes.buffer, bytes.byteOffset + at);
+      onEnd(Number(page.getBigUint64(6, true)));
+    }
     at = body;
   }
   return packets;
@@ -44,12 +48,19 @@ function createOpusPlayer(context, schedule, cancelled, onError = () => {}) {
   let decoder = null;
   let timestamp = 0;
   let failure = null;
+  let preSkip = 0;
+  let finalGranule = Infinity;
+  let playedFrames = 0;
 
   const output = data => {
     try {
       if (cancelled()) return;
-      const audio = context.createBuffer(1, data.numberOfFrames, data.sampleRate);
-      data.copyTo(audio.getChannelData(0), { planeIndex: 0, format: 'f32-planar' });
+      // WebCodecs applies OpusHead pre-skip but never sees the Ogg end trim.
+      const frames = Math.min(data.numberOfFrames, finalGranule - preSkip - playedFrames);
+      if (frames <= 0) return;
+      const audio = context.createBuffer(1, frames, data.sampleRate);
+      data.copyTo(audio.getChannelData(0), { planeIndex: 0, format: 'f32-planar', frameCount: frames });
+      playedFrames += frames;
       schedule(audio);
     } finally {
       data.close();
@@ -60,11 +71,13 @@ function createOpusPlayer(context, schedule, cancelled, onError = () => {}) {
     feed(bytes) {
       if (cancelled() || !bytes.length) return;
       if (failure) throw failure;
-      for (const packet of oggPackets(bytes, carry)) {
+      const packets = oggPackets(bytes, carry, granule => { finalGranule = granule; });
+      for (const packet of packets) {
         const magic = String.fromCharCode(...packet.subarray(0, 8));
         if (magic === 'OpusTags') continue;
         if (magic === 'OpusHead') {
           if (!decoder) {
+            preSkip = new DataView(packet.buffer, packet.byteOffset, packet.byteLength).getUint16(10, true);
             decoder = new AudioDecoder({
               output,
               error: err => {

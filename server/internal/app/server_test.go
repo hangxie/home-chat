@@ -12,7 +12,6 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -210,7 +209,6 @@ func TestWebSocketVoiceTurnPCMOpusAndCompact(t *testing.T) {
 	slog.SetDefault(logger)
 	defer slog.SetDefault(previous)
 	backends := startFakeBackends(t)
-	ffmpegPath, _ := exec.LookPath("ffmpeg")
 	cfg := config.Config{
 		STTURL:        backends.URL + "/v1",
 		LLMURL:        backends.URL + "/v1",
@@ -219,7 +217,6 @@ func TestWebSocketVoiceTurnPCMOpusAndCompact(t *testing.T) {
 		LLMMaxTokens:  512,
 		ContextTokens: 16384,
 		SessionSecret: "test-secret",
-		FFmpegPath:    ffmpegPath,
 	}
 	authMgr, err := auth.NewManager(cfg, nil)
 	if err != nil {
@@ -341,23 +338,19 @@ func TestWebSocketVoiceTurnPCMOpusAndCompact(t *testing.T) {
 		t.Fatalf("expected PCM audio frames, got frames=%d bytes=%d", frames, len(pcmData))
 	}
 
-	// 2. Opus turn (when ffmpeg is installed)
-	if cfg.FFmpegAvailable() {
-		reply, frames, opusData := runVoiceTurn(2, "opus", 0.8)
-		if reply != "Hello back! How can I help?" {
-			t.Fatalf("opus reply = %q", reply)
-		}
-		if frames == 0 || !bytes.Contains(opusData, []byte("OggS")) || !bytes.Contains(opusData, []byte("OpusHead")) {
-			t.Fatalf("expected Ogg Opus frames, got frames=%d bytes=%d", frames, len(opusData))
-		}
+	// 2. Opus turn
+	reply, frames, opusData := runVoiceTurn(2, "opus", 0.8)
+	if reply != "Hello back! How can I help?" {
+		t.Fatalf("opus reply = %q", reply)
+	}
+	if frames == 0 || !bytes.Contains(opusData, []byte("OggS")) || !bytes.Contains(opusData, []byte("OpusHead")) {
+		t.Fatalf("expected Ogg Opus frames, got frames=%d bytes=%d", frames, len(opusData))
 	}
 
 	// 3. Adjusted PCM turn
-	if cfg.FFmpegAvailable() {
-		_, _, slow := runVoiceTurn(3, "pcm", 0.5)
-		if len(slow) <= len(pcmData) {
-			t.Fatalf("slowed PCM %d bytes, original %d", len(slow), len(pcmData))
-		}
+	_, _, slow := runVoiceTurn(3, "pcm", 0.5)
+	if len(slow) <= len(pcmData) {
+		t.Fatalf("slowed PCM %d bytes, original %d", len(slow), len(pcmData))
 	}
 
 	// 4. Compaction over WebSocket
@@ -518,26 +511,25 @@ func TestConfigAudienceScope(t *testing.T) {
 	}
 }
 
-func TestAdjustedTurnWithoutFFmpeg(t *testing.T) {
+func TestAdjustedTurnSkipsSilentSentence(t *testing.T) {
 	backends := startFakeBackends(t)
 	var calls atomic.Int32
 	tts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["speed"] != 0.75 || body["stream"] != false || body["stream_format"] != nil {
-			t.Errorf("unexpected fallback request: %v", body)
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["speed"] != nil || body["stream_format"] != "sse" {
+			t.Errorf("unexpected speech request: %v", body)
 		}
-		w.Header().Set("Content-Type", "audio/pcm")
-		w.Header().Set("X-Audio-Sample-Rate", "16000")
-		w.Header().Set("X-Audio-Channels", "1")
+		w.Header().Set("Content-Type", "text/event-stream")
 		if calls.Add(1) > 1 {
-			w.Write([]byte{1, 2})
+			io.WriteString(w, "data: {\"type\":\"speech.audio.delta\",\"sample_rate\":16000,\"audio\":\"AQI=\"}\n\n")
 		}
+		io.WriteString(w, "data: {\"type\":\"speech.audio.done\"}\n\n")
 	}))
 	defer tts.Close()
 	cfg := config.Config{LLMURL: backends.URL + "/v1", TTSURL: tts.URL, Voice: "anna", LLMModel: "test"}
 	client := backend.NewClient(cfg)
 	defer client.CloseIdleConnections()
-	req := turn.Request{TurnID: 1, Text: "hello", Codec: "opus", TTS: turn.TTSOverrides{Speed: 0.75}}
+	req := turn.Request{TurnID: 1, Text: "hello", Codec: "pcm", TTS: turn.TTSOverrides{Speed: 0.75}}
 	var got bytes.Buffer
 	var metaCount int
 	turn.NewOrchestrator(cfg, client).RunTurn(t.Context(), req, func(event map[string]any) error {
