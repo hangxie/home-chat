@@ -119,6 +119,7 @@ func (o *Orchestrator) SetToolExecutor(exec ToolExecutor) {
 }
 
 // RunTurn runs one full turn, invoking emitJSON for control events and emitAudio for binary audio frames.
+// emitAudio must consume or copy frame.Data before returning.
 func (o *Orchestrator) RunTurn(
 	ctx context.Context,
 	req Request,
@@ -130,6 +131,13 @@ func (o *Orchestrator) RunTurn(
 	timings := Timings{}
 	text := strings.TrimSpace(req.Text)
 	detectedLang := ""
+
+	speed, err := audio.NormalizeSpeed(req.TTS.Speed)
+	if err != nil {
+		_ = emitJSON(map[string]any{"type": "error", "turn_id": req.TurnID, "stage": "protocol", "message": err.Error()})
+		return
+	}
+	req.TTS.Speed = speed
 
 	// 1. Speech-to-Text for voice turns.
 	if len(req.Audio) > 0 {
@@ -218,7 +226,7 @@ func (o *Orchestrator) RunTurn(
 	messages = append(messages, backend.Message{Role: "user", Content: userContent})
 
 	// Determine effective output audio codec.
-	useOpus := strings.EqualFold(req.Codec, "opus") && o.cfg.OpusAvailable
+	useOpus := strings.EqualFold(req.Codec, "opus") && o.cfg.FFmpegAvailable()
 	codecName := "pcm"
 	codecByte := CodecPCM
 	if useOpus {
@@ -394,8 +402,11 @@ func (o *Orchestrator) synthesizeChunk(
 	emitAudio func(AudioFrame) error,
 ) error {
 	ctx = observe.With(ctx, "chunk", chunkIndex)
-	observe.Logger(ctx).Debug("synthesizing speech", "peer", "tts", "text_bytes", len(text), "codec", codecName)
-	var opus *audio.OpusStream
+	speed := req.TTS.Speed
+	// FFmpeg can adjust tempo while the TTS service continues streaming at 1x.
+	localTempo := speed != 1 && o.cfg.FFmpegAvailable()
+	observe.Logger(ctx).Debug("synthesizing speech", "peer", "tts", "text_bytes", len(text), "codec", codecName, "speed", speed, "local_tempo", localTempo)
+	var stream *audio.Stream
 	metaSent := false
 
 	sendMeta := func(sampleRate int) error {
@@ -421,46 +432,38 @@ func (o *Orchestrator) synthesizeChunk(
 		RefAudio:        req.TTS.RefAudio,
 		RefText:         req.TTS.RefText,
 		XVectorOnlyMode: req.TTS.XVectorOnlyMode,
-		Speed:           req.TTS.Speed,
 		Instructions:    req.TTS.Instructions,
 		Seed:            req.TTS.Seed,
 	}
 
+	if speed != 1 && !localTempo {
+		ttsReq.Speed = speed
+	}
+
+	deliver := func(data []byte) error {
+		recordFirstAudio()
+		return emitAudio(AudioFrame{TurnID: req.TurnID, ChunkIndex: chunkIndex, Codec: codecByte, Data: data})
+	}
 	streamErr := o.backend.StreamTTS(ctx, ttsReq, func(pcm []byte, sampleRate int) error {
 		if err := sendMeta(sampleRate); err != nil {
 			return err
 		}
-		if !useOpus {
-			recordFirstAudio()
-			return emitAudio(AudioFrame{
-				TurnID:     req.TurnID,
-				ChunkIndex: chunkIndex,
-				Codec:      codecByte,
-				ChunkEnd:   false,
-				Data:       pcm,
-			})
+		if !useOpus && !localTempo {
+			return deliver(pcm)
 		}
-		if opus == nil {
+		if stream == nil {
 			var err error
-			opus, err = audio.StartOpusStream(ctx, o.cfg.FFmpegPath, sampleRate, func(page []byte) error {
-				recordFirstAudio()
-				return emitAudio(AudioFrame{
-					TurnID:     req.TurnID,
-					ChunkIndex: chunkIndex,
-					Codec:      codecByte,
-					ChunkEnd:   false,
-					Data:       page,
-				})
-			})
+			opts := audio.StreamOptions{SampleRate: sampleRate, Speed: speed, Opus: useOpus}
+			stream, err = audio.StartStream(ctx, o.cfg.FFmpegPath, opts, deliver)
 			if err != nil {
 				return err
 			}
 		}
-		return opus.Write(pcm)
+		return stream.Write(pcm)
 	})
 
-	if opus != nil {
-		closeErr := opus.Close()
+	if stream != nil {
+		closeErr := stream.Close()
 		if streamErr == nil && closeErr != nil {
 			streamErr = closeErr
 		}

@@ -14,6 +14,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/hangxie/home-chat/server/internal/audio"
 	"github.com/hangxie/home-chat/server/internal/config"
 	"github.com/hangxie/home-chat/server/internal/observe"
 	"github.com/hangxie/home-chat/server/internal/turn"
@@ -298,6 +299,12 @@ func (s *session) handleTurnStart(msg ClientMessage, size int) {
 			"stage":   "protocol",
 			"message": "turn.start requires non-zero turn_id",
 		})
+		return
+	}
+
+	// Reject invalid turns before cancelling the current turn or accepting audio.
+	if _, err := audio.NormalizeSpeed(msg.TTS.Speed); err != nil {
+		_ = s.sendJSON(s.connCtx, map[string]any{"type": "error", "turn_id": msg.TurnID, "stage": "protocol", "message": err.Error()})
 		return
 	}
 

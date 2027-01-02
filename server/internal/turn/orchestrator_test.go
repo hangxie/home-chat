@@ -3,6 +3,7 @@ package turn
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -76,5 +77,23 @@ func TestColdModelDiscoveryRetriesImmediately(t *testing.T) {
 	b.err = nil
 	if got := o.resolveModel(t.Context(), ""); got != "available" {
 		t.Fatal("cold start failure blocked retry")
+	}
+}
+
+func TestInvalidSpeedBeforeTranscription(t *testing.T) {
+	o := NewOrchestrator(config.Config{}, nil)
+	for _, speed := range []float64{math.NaN(), 0.24, 2.1} {
+		req := Request{Audio: []byte("OggS"), TTS: TTSOverrides{Speed: speed}}
+		var events int
+		o.RunTurn(t.Context(), req, func(ev map[string]any) error {
+			events++
+			if ev["type"] != "error" || ev["stage"] != "protocol" {
+				t.Errorf("speed %g: %v", speed, ev)
+			}
+			return nil
+		}, nil)
+		if events != 1 {
+			t.Errorf("speed %g: received %d events", speed, events)
+		}
 	}
 }

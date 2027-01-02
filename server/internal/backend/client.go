@@ -1,7 +1,6 @@
 package backend
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -9,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hangxie/home-chat/server/internal/audio"
 	"github.com/hangxie/home-chat/server/internal/config"
 	"github.com/hangxie/home-chat/server/internal/observe"
 )
@@ -281,67 +282,62 @@ func (c *Client) StreamChat(
 	}
 	defer resp.Body.Close()
 
-	reader := bufio.NewReaderSize(resp.Body, 16*1024)
-	finished := false
+	events := newSSEReader(resp.Body)
 	for {
-		line, err := reader.ReadString('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
+		data, err := events.next()
+		if errors.Is(err, io.EOF) && ctx.Err() == nil {
+			return &Error{Service: "LLM", Status: 200, Message: "stream ended before [DONE]"}
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return err
 		}
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "data:") {
-			data := strings.TrimSpace(trimmed[5:])
-			if data == "[DONE]" {
-				finished = true
-				break
+		if len(data) == 0 {
+			continue
+		}
+		if string(data) == doneMarker {
+			return ctx.Err()
+		}
+		var event struct {
+			Error any `json:"error"`
+			Usage *struct {
+				PromptTokens        int `json:"prompt_tokens"`
+				CompletionTokens    int `json:"completion_tokens"`
+				PromptTokensDetails *struct {
+					CachedTokens *int `json:"cached_tokens"`
+				} `json:"prompt_tokens_details"`
+			} `json:"usage"`
+			Choices []struct {
+				Delta struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if data[0] != '{' || json.Unmarshal(data, &event) != nil {
+			return &Error{Service: "LLM", Status: http.StatusBadGateway, Message: "invalid LLM stream event"}
+		}
+		if event.Error != nil {
+			return &Error{Service: "LLM", Status: 200, Message: extractErrorMessage(event.Error)}
+		}
+		if event.Usage != nil && onUsage != nil {
+			u := TokenUsage{
+				PromptTokens:     event.Usage.PromptTokens,
+				CompletionTokens: event.Usage.CompletionTokens,
 			}
-			if data != "" {
-				var event struct {
-					Error any `json:"error"`
-					Usage *struct {
-						PromptTokens        int `json:"prompt_tokens"`
-						CompletionTokens    int `json:"completion_tokens"`
-						PromptTokensDetails *struct {
-							CachedTokens *int `json:"cached_tokens"`
-						} `json:"prompt_tokens_details"`
-					} `json:"usage"`
-					Choices []struct {
-						Delta struct {
-							Content string `json:"content"`
-						} `json:"delta"`
-					} `json:"choices"`
-				}
-				if uErr := json.Unmarshal([]byte(data), &event); uErr == nil {
-					if event.Error != nil {
-						return &Error{Service: "LLM", Status: 200, Message: extractErrorMessage(event.Error)}
-					}
-					if event.Usage != nil && onUsage != nil {
-						u := TokenUsage{
-							PromptTokens:     event.Usage.PromptTokens,
-							CompletionTokens: event.Usage.CompletionTokens,
-						}
-						if event.Usage.PromptTokensDetails != nil {
-							u.CachedTokens = event.Usage.PromptTokensDetails.CachedTokens
-						}
-						onUsage(u)
-					}
-					if len(event.Choices) > 0 && event.Choices[0].Delta.Content != "" {
-						observe.Logger(ctx).Log(ctx, observe.Trace, "received text delta", "from", "llm", "to", "server", "bytes", len(event.Choices[0].Delta.Content))
-						if err := onDelta(event.Choices[0].Delta.Content); err != nil {
-							return err
-						}
-					}
-				}
+			if event.Usage.PromptTokensDetails != nil {
+				u.CachedTokens = event.Usage.PromptTokensDetails.CachedTokens
+			}
+			onUsage(u)
+		}
+		if len(event.Choices) > 0 && event.Choices[0].Delta.Content != "" {
+			observe.Logger(ctx).Log(ctx, observe.Trace, "received text delta", "from", "llm", "to", "server", "bytes", len(event.Choices[0].Delta.Content))
+			if err := onDelta(event.Choices[0].Delta.Content); err != nil {
+				return err
 			}
 		}
-		if errors.Is(err, io.EOF) {
-			break
-		}
 	}
-	if !finished && ctx.Err() == nil {
-		return &Error{Service: "LLM", Status: 200, Message: "stream ended before [DONE]"}
-	}
-	return ctx.Err()
 }
 
 // Summarize runs a non-streaming compaction call appending SummaryRequest.
@@ -397,13 +393,21 @@ func (c *Client) Summarize(ctx context.Context, messages []Message, model string
 	return strings.TrimSpace(out.Choices[0].Message.Content), nil
 }
 
-// StreamTTS streams 24 kHz 16-bit LE mono PCM chunks over SSE from POST {tts_url}/audio/speech,
-// retrying HTTP 429/503 up to 20 s.
+// StreamTTS delivers mono 16-bit LE PCM from /audio/speech.
+// onPCM must consume or copy each slice before returning.
+// Backend-adjusted speed requires a non-streaming response for each sentence chunk.
 func (c *Client) StreamTTS(
 	ctx context.Context,
 	reqSpec TTSRequest,
 	onPCM func(pcm []byte, sampleRate int) error,
 ) error {
+	if onPCM == nil {
+		return errors.New("missing PCM callback")
+	}
+	speed, err := audio.NormalizeSpeed(reqSpec.Speed)
+	if err != nil {
+		return err
+	}
 	model := c.cfg.TTSModel
 	if model == "" {
 		model = "tts"
@@ -423,7 +427,6 @@ func (c *Client) StreamTTS(
 		"input":           reqSpec.Text,
 		"language":        lang,
 		"response_format": "pcm",
-		"stream_format":   "sse",
 	}
 
 	if ref := strings.TrimSpace(reqSpec.RefAudio); ref != "" {
@@ -447,8 +450,12 @@ func (c *Client) StreamTTS(
 		payload["voice"] = voice
 	}
 
-	if reqSpec.Speed > 0 && (reqSpec.Speed < 0.999 || reqSpec.Speed > 1.001) {
-		payload["speed"] = reqSpec.Speed
+	adjustSpeed := speed != 1
+	if adjustSpeed {
+		payload["speed"] = speed
+		payload["stream"] = false
+	} else {
+		payload["stream_format"] = "sse"
 	}
 	if inst := strings.TrimSpace(reqSpec.Instructions); inst != "" {
 		payload["instructions"] = inst
@@ -494,65 +501,103 @@ func (c *Client) StreamTTS(
 	}
 	defer resp.Body.Close()
 
-	ct := resp.Header.Get("Content-Type")
-	if !strings.HasPrefix(ct, "text/event-stream") {
-		return &Error{Service: "TTS", Status: resp.StatusCode, Message: "answered without an event stream"}
+	contentType := resp.Header.Get("Content-Type")
+	ct, params, parseErr := mime.ParseMediaType(contentType)
+	if contentType != "" && parseErr != nil {
+		return &Error{Service: "TTS", Status: http.StatusBadGateway, Message: "malformed TTS Content-Type"}
 	}
-
+	// Both playback paths consume mono samples. Never reinterpret interleaved channels as mono.
+	for _, channels := range []string{resp.Header.Get("X-Audio-Channels"), params["channels"]} {
+		if channels != "" && strings.TrimSpace(channels) != "1" {
+			return &Error{Service: "TTS", Status: http.StatusBadGateway, Message: "expected mono PCM audio"}
+		}
+	}
 	sampleRate := config.TTSSampleRate
-	if rawSR := strings.TrimSpace(resp.Header.Get("X-Audio-Sample-Rate")); rawSR != "" {
-		if parsed, err := strconv.Atoi(rawSR); err == nil && parsed > 0 {
+	for _, raw := range []string{resp.Header.Get("X-Audio-Sample-Rate"), params["rate"]} {
+		if parsed, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && parsed > 0 {
 			sampleRate = parsed
-		}
-	}
-
-	reader := bufio.NewReaderSize(resp.Body, 32*1024)
-	finished := false
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
-			return err
-		}
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "data:") {
-			data := strings.TrimSpace(trimmed[5:])
-			if data != "" && data != "[DONE]" {
-				var event struct {
-					Type  string `json:"type"`
-					Audio string `json:"audio"`
-					Error any    `json:"error"`
-				}
-				if uErr := json.Unmarshal([]byte(data), &event); uErr == nil {
-					switch event.Type {
-					case "speech.audio.delta":
-						if event.Audio != "" {
-							pcm, decErr := base64.StdEncoding.DecodeString(event.Audio)
-							if decErr != nil {
-								return fmt.Errorf("decode tts audio base64: %w", decErr)
-							}
-							if len(pcm) > 0 {
-								observe.Logger(ctx).Log(ctx, observe.Trace, "received audio", "from", "tts", "to", "server", "bytes", len(pcm), "sample_rate", sampleRate)
-								if err := onPCM(pcm, sampleRate); err != nil {
-									return err
-								}
-							}
-						}
-					case "speech.audio.error", "error":
-						return &Error{Service: "TTS", Status: 500, Message: extractErrorMessage(event.Error)}
-					case "speech.audio.done":
-						finished = true
-					}
-				}
-			}
-		}
-		if finished || errors.Is(err, io.EOF) {
 			break
 		}
 	}
-	if !finished && ctx.Err() == nil {
-		return &Error{Service: "TTS", Status: 502, Message: "TTS stream ended without finishing"}
+
+	deliver := func(pcm []byte) error {
+		observe.Logger(ctx).Log(ctx, observe.Trace, "received audio", "from", "tts", "to", "server", "bytes", len(pcm), "sample_rate", sampleRate)
+		return onPCM(pcm, sampleRate)
 	}
-	return ctx.Err()
+	if adjustSpeed {
+		if ct != "audio/pcm" {
+			return &Error{Service: "TTS", Status: 502, Message: "expected raw PCM audio"}
+		}
+		return audio.ReadPCM(resp.Body, deliver)
+	}
+	if ct != "text/event-stream" {
+		return &Error{Service: "TTS", Status: 502, Message: "answered without an event stream"}
+	}
+
+	events := newSSEReader(resp.Body)
+	sentAudio := false
+	for {
+		payload, err := events.next()
+		if errors.Is(err, io.EOF) {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return &Error{Service: "TTS", Status: 502, Message: "TTS stream ended without finishing"}
+		}
+		if err != nil {
+			return err
+		}
+		if len(payload) == 0 || string(payload) == doneMarker {
+			continue
+		}
+		var event struct {
+			Type  string `json:"type"`
+			Error any    `json:"error"`
+		}
+		if json.Unmarshal(payload, &event) != nil {
+			return &Error{Service: "TTS", Status: http.StatusBadGateway, Message: "invalid TTS stream event"}
+		}
+		switch event.Type {
+		case "speech.audio.delta":
+			// Other event types can use these fields with unrelated schemas.
+			var delta struct {
+				Audio      string `json:"audio"`
+				SampleRate *int   `json:"sample_rate"`
+				Channels   *int   `json:"channels"`
+			}
+			if json.Unmarshal(payload, &delta) != nil {
+				return &Error{Service: "TTS", Status: http.StatusBadGateway, Message: "invalid TTS audio delta"}
+			}
+			if delta.Channels != nil && *delta.Channels != 1 {
+				return &Error{Service: "TTS", Status: http.StatusBadGateway, Message: "expected mono PCM audio"}
+			}
+			// The first PCM delivery fixes the playback and FFmpeg rates for this sentence.
+			if delta.SampleRate != nil {
+				rate := *delta.SampleRate
+				if rate <= 0 {
+					return &Error{Service: "TTS", Status: http.StatusBadGateway, Message: "invalid TTS sample rate"}
+				}
+				if sentAudio && rate != sampleRate {
+					return &Error{Service: "TTS", Status: http.StatusBadGateway, Message: "TTS sample rate changed mid-stream"}
+				}
+				sampleRate = rate
+			}
+			pcm, decErr := base64.StdEncoding.DecodeString(delta.Audio)
+			if decErr != nil {
+				return fmt.Errorf("decode tts audio base64: %w", decErr)
+			}
+			if len(pcm) > 0 {
+				if err := deliver(pcm); err != nil {
+					return err
+				}
+				sentAudio = true
+			}
+		case "speech.audio.error", "error":
+			return &Error{Service: "TTS", Status: 500, Message: extractErrorMessage(event.Error)}
+		case "speech.audio.done":
+			return ctx.Err()
+		}
+	}
 }
 
 func (c *Client) getJSON(ctx context.Context, service, operation, endpoint, token string) ([]byte, error) {
