@@ -3,7 +3,6 @@ package audio
 import (
 	"bytes"
 	"errors"
-	"io"
 )
 
 // Format describes a detected audio container format for STT forwarding.
@@ -47,42 +46,4 @@ func NormalizeSpeed(speed float64) (float64, error) {
 		return 0, errors.New("speed must be between 0.25 and 2")
 	}
 	return speed, nil
-}
-
-// ReadPCM keeps 16-bit samples intact across arbitrary read boundaries.
-// A silent sentence may produce no samples. The callback must consume the bytes before returning.
-func ReadPCM(r io.Reader, deliver func([]byte) error) error {
-	buf := make([]byte, 16*1024)
-	pending := 0
-	emptyReads := 0
-	for {
-		n, err := r.Read(buf[pending:])
-		if n == 0 && err == nil {
-			emptyReads++
-			if emptyReads >= 100 {
-				return io.ErrNoProgress
-			}
-			continue
-		}
-		emptyReads = 0
-		n += pending
-		if whole := n &^ 1; whole > 0 {
-			if sendErr := deliver(buf[:whole]); sendErr != nil {
-				return sendErr
-			}
-		}
-		pending = n % 2
-		if pending != 0 {
-			buf[0] = buf[n-1]
-		}
-		if err == io.EOF {
-			if pending != 0 {
-				return errors.New("incomplete PCM sample")
-			}
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-	}
 }

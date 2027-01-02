@@ -108,7 +108,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, _ *http.Request) {
 			"context_tokens": s.cfg.ContextTokens,
 		},
 		"features": map[string]any{
-			"opus": s.cfg.FFmpegAvailable(),
+			"opus": true,
 			"mcp":  false,
 		},
 	}

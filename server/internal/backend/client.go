@@ -17,7 +17,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hangxie/home-chat/server/internal/audio"
 	"github.com/hangxie/home-chat/server/internal/config"
 	"github.com/hangxie/home-chat/server/internal/observe"
 )
@@ -80,7 +79,6 @@ type TTSRequest struct {
 	RefAudio        string
 	RefText         string
 	XVectorOnlyMode bool
-	Speed           float64
 	Instructions    string
 	Seed            *int
 }
@@ -395,7 +393,6 @@ func (c *Client) Summarize(ctx context.Context, messages []Message, model string
 
 // StreamTTS delivers mono 16-bit LE PCM from /audio/speech.
 // onPCM must consume or copy each slice before returning.
-// Backend-adjusted speed requires a non-streaming response for each sentence chunk.
 func (c *Client) StreamTTS(
 	ctx context.Context,
 	reqSpec TTSRequest,
@@ -403,10 +400,6 @@ func (c *Client) StreamTTS(
 ) error {
 	if onPCM == nil {
 		return errors.New("missing PCM callback")
-	}
-	speed, err := audio.NormalizeSpeed(reqSpec.Speed)
-	if err != nil {
-		return err
 	}
 	model := c.cfg.TTSModel
 	if model == "" {
@@ -427,6 +420,7 @@ func (c *Client) StreamTTS(
 		"input":           reqSpec.Text,
 		"language":        lang,
 		"response_format": "pcm",
+		"stream_format":   "sse",
 	}
 
 	if ref := strings.TrimSpace(reqSpec.RefAudio); ref != "" {
@@ -450,13 +444,6 @@ func (c *Client) StreamTTS(
 		payload["voice"] = voice
 	}
 
-	adjustSpeed := speed != 1
-	if adjustSpeed {
-		payload["speed"] = speed
-		payload["stream"] = false
-	} else {
-		payload["stream_format"] = "sse"
-	}
 	if inst := strings.TrimSpace(reqSpec.Instructions); inst != "" {
 		payload["instructions"] = inst
 	}
@@ -506,16 +493,16 @@ func (c *Client) StreamTTS(
 	if contentType != "" && parseErr != nil {
 		return &Error{Service: "TTS", Status: http.StatusBadGateway, Message: "malformed TTS Content-Type"}
 	}
-	// Both playback paths consume mono samples. Never reinterpret interleaved channels as mono.
-	for _, channels := range []string{resp.Header.Get("X-Audio-Channels"), params["channels"]} {
-		if channels != "" && strings.TrimSpace(channels) != "1" {
+	// Some SSE backends provide audio metadata only as media type parameters.
+	for _, raw := range []string{resp.Header.Get("X-Audio-Channels"), params["channels"]} {
+		if channels := strings.TrimSpace(raw); channels != "" && channels != "1" {
 			return &Error{Service: "TTS", Status: http.StatusBadGateway, Message: "expected mono PCM audio"}
 		}
 	}
 	sampleRate := config.TTSSampleRate
 	for _, raw := range []string{resp.Header.Get("X-Audio-Sample-Rate"), params["rate"]} {
-		if parsed, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && parsed > 0 {
-			sampleRate = parsed
+		if rate, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && rate > 0 {
+			sampleRate = rate
 			break
 		}
 	}
@@ -523,12 +510,6 @@ func (c *Client) StreamTTS(
 	deliver := func(pcm []byte) error {
 		observe.Logger(ctx).Log(ctx, observe.Trace, "received audio", "from", "tts", "to", "server", "bytes", len(pcm), "sample_rate", sampleRate)
 		return onPCM(pcm, sampleRate)
-	}
-	if adjustSpeed {
-		if ct != "audio/pcm" {
-			return &Error{Service: "TTS", Status: 502, Message: "expected raw PCM audio"}
-		}
-		return audio.ReadPCM(resp.Body, deliver)
 	}
 	if ct != "text/event-stream" {
 		return &Error{Service: "TTS", Status: 502, Message: "answered without an event stream"}
@@ -571,7 +552,7 @@ func (c *Client) StreamTTS(
 			if delta.Channels != nil && *delta.Channels != 1 {
 				return &Error{Service: "TTS", Status: http.StatusBadGateway, Message: "expected mono PCM audio"}
 			}
-			// The first PCM delivery fixes the playback and FFmpeg rates for this sentence.
+			// The first PCM delivery fixes the playback and encoder rates for this sentence.
 			if delta.SampleRate != nil {
 				rate := *delta.SampleRate
 				if rate <= 0 {

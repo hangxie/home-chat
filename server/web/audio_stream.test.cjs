@@ -42,14 +42,12 @@ test('Ogg lacing joins continued packets and rejects truncated pages', () => {
   }
 });
 
-test('FFmpeg Ogg stream configures WebCodecs, schedules audio and flushes', async t => {
-  const { error, status, stdout, stderr } = spawnSync('ffmpeg', [
-    '-loglevel', 'error', '-f', 's16le', '-ar', '24000', '-ac', '1', '-i', 'pipe:0',
-    '-c:a', 'libopus', '-frame_duration', '20', '-page_duration', '50000', '-f', 'ogg', 'pipe:1',
-  ], { input: Buffer.alloc(24000) });
-  if (error?.code === 'ENOENT') return t.skip('FFmpeg unavailable');
+test('Go Ogg stream configures WebCodecs, schedules audio and flushes', async () => {
+  const { status, stdout, stderr } = spawnSync(process.env.GO || 'go', ['run', './web/testdata'], {
+    cwd: __dirname + '/..',
+  });
   assert.equal(status, 0, stderr?.toString());
-  let frames = 0, released = 0, scheduled = 0, flushed = false, closed = false;
+  let frames = 0, released = 0, scheduled = 0, samplesPlayed = 0, flushed = false, closed = false;
   const { createOpusPlayer } = load({
     EncodedAudioChunk: class { constructor(init) { Object.assign(this, init); } },
     AudioDecoder: class {
@@ -65,8 +63,8 @@ test('FFmpeg Ogg stream configures WebCodecs, schedules audio and flushes', asyn
         assert.equal(chunk.duration, 20000);
         assert.equal(chunk.timestamp, frames++ * 20000);
         this.output({
-          numberOfFrames: 960, sampleRate: 48000,
-          copyTo(dest) { dest[0] = 1; },
+          numberOfFrames: frames === 1 ? 648 : 960, sampleRate: 48000,
+          copyTo(dest, opts) { assert.equal(dest.length, opts.frameCount); dest[0] = 1; },
           close() { released++; },
         });
       }
@@ -76,7 +74,8 @@ test('FFmpeg Ogg stream configures WebCodecs, schedules audio and flushes', asyn
   });
   const player = createOpusPlayer({
     createBuffer(channels, length, rate) {
-      assert.deepEqual([channels, length, rate], [1, 960, 48000]);
+      assert.deepEqual([channels, rate], [1, 48000]);
+      samplesPlayed += length;
       const samples = new Float32Array(length);
       return { getChannelData: () => samples };
     },
@@ -84,9 +83,20 @@ test('FFmpeg Ogg stream configures WebCodecs, schedules audio and flushes', asyn
     assert.equal(audio.getChannelData(0)[0], 1);
     scheduled++;
   }, () => false);
-  player.feed(stdout);
+  // The first WebSocket frame combines both headers with the first audio page.
+  let start = 0;
+  for (let at = 0; at < stdout.length;) {
+    const lacing = stdout.subarray(at + 27, at + 27 + stdout[at + 26]);
+    const end = at + 27 + lacing.length + lacing.reduce((sum, n) => sum + n, 0);
+    if (stdout.readBigUInt64LE(at + 6) > 0n) {
+      player.feed(stdout.subarray(start, end));
+      start = end;
+    }
+    at = end;
+  }
   await player.finish();
-  assert.ok(frames >= 25);
+  assert.equal(frames, 26);
+  assert.equal(samplesPlayed, 24000);
   assert.equal(scheduled, frames);
   assert.equal(released, frames);
   assert.ok(closed);

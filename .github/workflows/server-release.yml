@@ -53,7 +53,7 @@ jobs:
           smoke_test arm64 qemu-aarch64 ./home-chat-linux-arm64
       - name: Build the image from source
         run: |
-          go_version=$(awk -F '[ .]+' '$1 == "go" {print $2 "." $3}' server/go.mod)
+          go_version=$(awk '$1 == "toolchain" {print substr($2, 3)}' server/go.mod)
           grep -Fx "ARG GO_VERSION=$go_version" server/Dockerfile
           docker build --tag home-chat:source ./server
       - name: Verify the source image reports a development build
@@ -71,7 +71,6 @@ jobs:
         run: |
           docker run -d --name home-chat -p 127.0.0.1:8090:8080 home-chat:test
           trap 'docker logs home-chat && docker rm -f home-chat' EXIT
-          docker exec home-chat ffmpeg -version
           docker cp home-chat:/usr/local/bin/home-chat image-binary
           cmp image-binary build/server/home-chat-linux-amd64
           curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8090/health > health.json
@@ -126,5 +125,5 @@ jobs:
           image="ghcr.io/${GITHUB_REPOSITORY,,}:$version"
           gh release create "$GITHUB_REF_NAME" --verify-tag --latest=false \
             --title "HomeChat server v$version" \
-            --notes "Linux amd64 and arm64 executables include the web client. Install FFmpeg for Opus encoding. Container image $image (linux/amd64). Commit $GITHUB_SHA." \
+            --notes "Linux amd64 and arm64 executables include the web client. Speech speed adjustment and Opus encoding are built in. Container image $image (linux/amd64). Commit $GITHUB_SHA." \
             home-chat-linux-amd64 home-chat-linux-arm64 SHA256SUMS

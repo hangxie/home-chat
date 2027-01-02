@@ -12,11 +12,11 @@ chmod +x home-chat-linux-amd64
 VCHAT_LISTEN_ADDR=127.0.0.1:8090 ./home-chat-linux-amd64
 ```
 
-The web client is embedded. Install FFmpeg for Opus encoding or use PCM without it. Run `make server-binaries` to build both Linux executables and their checksums in `build/server/`.
+The web client is embedded. Speech speed adjustment and Opus encoding are built into the executable. Run `make server-binaries` to build both Linux executables and their checksums in `build/server/`.
 
 The [Go server](server/) serves the [web client](server/web/) and coordinates speech recognition, chat completions, and speech synthesis. It streams audio over `/api/ws` using Ogg Opus or PCM.
 
-For local development with Go 1.26, start the server on a separate port from the LLM service.
+For local development with Go 1.27.4 or later, start the server on a separate port from the LLM service.
 
 ```bash
 export VCHAT_LISTEN_ADDR=127.0.0.1:8090
@@ -27,7 +27,7 @@ export VCHAT_VOICE=anna
 make server-run
 ```
 
-The web Speed slider applies to the next turn. With FFmpeg installed, HomeChat adjusts speech speed while streaming PCM or Opus. Without FFmpeg, custom speeds use non-streaming TTS per sentence chunk.
+The web Speed slider applies to the next turn. HomeChat adjusts speech speed from 0.25× to 2× while streaming PCM or Opus.
 
 Open [the web client](http://localhost:8090/) and allow microphone access. This local example runs without authentication. See [Zitadel OIDC](docs/design.md#2-authentication-zitadel-oidc) and the [server configuration](server/internal/config/config.go) for deployment options.
 

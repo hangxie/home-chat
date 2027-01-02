@@ -226,7 +226,7 @@ func (o *Orchestrator) RunTurn(
 	messages = append(messages, backend.Message{Role: "user", Content: userContent})
 
 	// Determine effective output audio codec.
-	useOpus := strings.EqualFold(req.Codec, "opus") && o.cfg.FFmpegAvailable()
+	useOpus := strings.EqualFold(req.Codec, "opus")
 	codecName := "pcm"
 	codecByte := CodecPCM
 	if useOpus {
@@ -403,27 +403,7 @@ func (o *Orchestrator) synthesizeChunk(
 ) error {
 	ctx = observe.With(ctx, "chunk", chunkIndex)
 	speed := req.TTS.Speed
-	// FFmpeg can adjust tempo while the TTS service continues streaming at 1x.
-	localTempo := speed != 1 && o.cfg.FFmpegAvailable()
-	observe.Logger(ctx).Debug("synthesizing speech", "peer", "tts", "text_bytes", len(text), "codec", codecName, "speed", speed, "local_tempo", localTempo)
-	var stream *audio.Stream
-	metaSent := false
-
-	sendMeta := func(sampleRate int) error {
-		if metaSent {
-			return nil
-		}
-		metaSent = true
-		return emitJSON(map[string]any{
-			"type":        "audio_meta",
-			"turn_id":     req.TurnID,
-			"index":       chunkIndex,
-			"text":        text,
-			"codec":       codecName,
-			"sample_rate": sampleRate,
-		})
-	}
-
+	observe.Logger(ctx).Debug("synthesizing speech", "peer", "tts", "text_bytes", len(text), "codec", codecName, "speed", speed)
 	ttsReq := backend.TTSRequest{
 		Text:            text,
 		Language:        ttsLang,
@@ -436,25 +416,37 @@ func (o *Orchestrator) synthesizeChunk(
 		Seed:            req.TTS.Seed,
 	}
 
-	if speed != 1 && !localTempo {
-		ttsReq.Speed = speed
-	}
-
+	var meta map[string]any
 	deliver := func(data []byte) error {
-		recordFirstAudio()
-		return emitAudio(AudioFrame{TurnID: req.TurnID, ChunkIndex: chunkIndex, Codec: codecByte, Data: data})
-	}
-	streamErr := o.backend.StreamTTS(ctx, ttsReq, func(pcm []byte, sampleRate int) error {
-		if err := sendMeta(sampleRate); err != nil {
+		if meta != nil {
+			if err := emitJSON(meta); err != nil {
+				return err
+			}
+		}
+		if err := emitAudio(AudioFrame{TurnID: req.TurnID, ChunkIndex: chunkIndex, Codec: codecByte, Data: data}); err != nil {
 			return err
 		}
-		if !useOpus && !localTempo {
-			return deliver(pcm)
+		if meta != nil {
+			recordFirstAudio()
+			meta = nil
 		}
+		return nil
+	}
+
+	var stream *audio.Stream
+	streamErr := o.backend.StreamTTS(ctx, ttsReq, func(pcm []byte, sampleRate int) error {
 		if stream == nil {
+			meta = map[string]any{
+				"type":        "audio_meta",
+				"turn_id":     req.TurnID,
+				"index":       chunkIndex,
+				"text":        text,
+				"codec":       codecName,
+				"sample_rate": sampleRate,
+			}
 			var err error
 			opts := audio.StreamOptions{SampleRate: sampleRate, Speed: speed, Opus: useOpus}
-			stream, err = audio.StartStream(ctx, o.cfg.FFmpegPath, opts, deliver)
+			stream, err = audio.StartStream(ctx, opts, deliver)
 			if err != nil {
 				return err
 			}
@@ -462,25 +454,13 @@ func (o *Orchestrator) synthesizeChunk(
 		return stream.Write(pcm)
 	})
 
-	if stream != nil {
-		closeErr := stream.Close()
-		if streamErr == nil && closeErr != nil {
-			streamErr = closeErr
-		}
-	}
-	if streamErr != nil {
+	if streamErr != nil || stream == nil {
 		return streamErr
 	}
-	if metaSent && ctx.Err() == nil {
-		return emitAudio(AudioFrame{
-			TurnID:     req.TurnID,
-			ChunkIndex: chunkIndex,
-			Codec:      codecByte,
-			ChunkEnd:   true,
-			Data:       nil,
-		})
+	if err := stream.Close(); err != nil {
+		return err
 	}
-	return nil
+	return emitAudio(AudioFrame{TurnID: req.TurnID, ChunkIndex: chunkIndex, Codec: codecByte, ChunkEnd: true})
 }
 
 // Compact folds older history messages into a summary, keeping the latest turns verbatim.

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -53,53 +52,50 @@ func TestStreamRetries(t *testing.T) {
 	}
 }
 
-func TestAdjustedSpeedRequestsRawPCM(t *testing.T) {
-	want := []byte{1, 2, 3, 4}
-	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-			return
-		}
-		if _, ok := body["stream_format"]; ok || body["response_format"] != "pcm" || body["speed"] != 0.75 || body["stream"] != false {
-			t.Errorf("unexpected adjusted request: %v", body)
-		}
-		w.Header().Set("Content-Type", "audio/pcm; rate=16000")
-		w.Write(want)
-	}))
-	defer peer.Close()
-	c := NewClient(config.Config{TTSURL: peer.URL, Voice: "test"})
-	defer c.CloseIdleConnections()
-	var got bytes.Buffer
-	err := c.StreamTTS(t.Context(), TTSRequest{Speed: 0.75}, func(pcm []byte, rate int) error {
-		if rate != 16000 {
-			t.Errorf("sample rate %d", rate)
-		}
-		got.Write(pcm)
-		return nil
-	})
-	if err != nil || !bytes.Equal(got.Bytes(), want) {
-		t.Fatalf("got %v, error %v", got.Bytes(), err)
-	}
-}
-
 func TestTTSUnexpectedContentType(t *testing.T) {
-	for status, want := range map[int]int{400: 400, 200: 502} {
+	for status, want := range map[int]int{400: 400, 200: 502, 204: 502} {
 		peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var body map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["speed"] != nil || body["stream_format"] != "sse" {
 				t.Errorf("expected SSE: %v", body)
+			}
+			if status == http.StatusNoContent {
+				w.WriteHeader(status)
+				return
 			}
 			w.Header().Set("Content-Type", "text/html")
 			w.WriteHeader(status)
 			io.WriteString(w, "<html>unexpected response</html>")
 		}))
 		c := NewClient(config.Config{TTSURL: peer.URL, Voice: "test"})
-		err := c.StreamTTS(t.Context(), TTSRequest{Speed: 1.0000001}, unexpectedPCM)
+		err := c.StreamTTS(t.Context(), TTSRequest{}, unexpectedPCM)
 		peer.Close()
 		var got *Error
 		if !errors.As(err, &got) || got.Status != want {
 			t.Errorf("upstream %d: got %v, want %d", status, err, want)
+		}
+	}
+}
+
+func TestStreamTTSRejectsResponseFormat(t *testing.T) {
+	for _, tc := range []struct{ media, channels, want string }{
+		{"text/event-stream", "2", "mono"},
+		{"text/event-stream; channels=2", "", "mono"},
+		{"text/event-stream; channels=2", "1", "mono"},
+		{"text/event-stream; channels", "", "malformed"},
+		{"audio/pcm", "", "event stream"},
+	} {
+		peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", tc.media)
+			w.Header().Set("X-Audio-Channels", tc.channels)
+			io.WriteString(w, "data: {\"type\":\"speech.audio.done\"}\n\n")
+		}))
+		c := NewClient(config.Config{Voice: "test", TTSURL: peer.URL})
+		err := c.StreamTTS(t.Context(), TTSRequest{}, unexpectedPCM)
+		peer.Close()
+		var got *Error
+		if !errors.As(err, &got) || got.Status != 502 || !strings.Contains(got.Message, tc.want) {
+			t.Errorf("%s: %v", tc.media, err)
 		}
 	}
 }
@@ -112,90 +108,6 @@ func TestStreamTTSRequiresCallback(t *testing.T) {
 	}
 }
 
-func TestTTSNoContentAndRawMediaType(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		speed     float64
-		status    int
-		mediaType string
-		body      string
-		wantError string
-	}{
-		{"missing SSE", 0, 204, "", "", "event stream"},
-		{"missing PCM", 0.75, 204, "", "", "raw PCM"},
-		{"missing type", 0.75, 200, "", "binary", "raw PCM"},
-		{"empty PCM", 0.75, 200, "audio/pcm", "", ""},
-		{"untyped binary", 0.75, 200, "application/octet-stream", `{"error":"oops"}`, "raw PCM"},
-		{"malformed type", 0.75, 200, "audio/pcm; channels", "binary", "malformed"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if tc.mediaType == "" {
-					w.Header()["Content-Type"] = nil // Suppress automatic type detection.
-				} else {
-					w.Header().Set("Content-Type", tc.mediaType)
-				}
-				w.WriteHeader(tc.status)
-				if tc.body != "" {
-					io.WriteString(w, tc.body)
-				}
-			}))
-			defer peer.Close()
-			c := NewClient(config.Config{TTSURL: peer.URL, Voice: "test"})
-			defer c.CloseIdleConnections()
-			err := c.StreamTTS(t.Context(), TTSRequest{Speed: tc.speed}, unexpectedPCM)
-			var got *Error
-			if tc.wantError != "" {
-				if !errors.As(err, &got) || got.Status != 502 || !strings.Contains(got.Message, tc.wantError) {
-					t.Fatalf("expected 502, got %v", err)
-				}
-			} else if err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
-}
-
-func TestStreamTTSRejectsInvalidSpeed(t *testing.T) {
-	c := NewClient(config.Config{Voice: "test"})
-	defer c.CloseIdleConnections()
-	for _, speed := range []float64{0.1, 3, math.NaN()} {
-		err := c.StreamTTS(t.Context(), TTSRequest{Speed: speed}, unexpectedPCM)
-		if err == nil || !strings.Contains(err.Error(), "speed must be between") {
-			t.Errorf("speed %g: %v", speed, err)
-		}
-	}
-}
-
-func TestStreamTTSRejectsMultichannelAudio(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		speed     float64
-		mediaType string
-		channels  string
-	}{
-		{"stereo PCM", 0.75, "audio/pcm", "2"},
-		{"stereo SSE", 1, "text/event-stream", "2"},
-		{"conflicting metadata", 0.75, "audio/pcm; channels=2", "1"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", tc.mediaType)
-				w.Header().Set("X-Audio-Channels", tc.channels)
-				w.Write([]byte{1, 2, 3, 4})
-			}))
-			defer peer.Close()
-			c := NewClient(config.Config{Voice: "test", TTSURL: peer.URL})
-			defer c.CloseIdleConnections()
-			err := c.StreamTTS(t.Context(), TTSRequest{Speed: tc.speed}, unexpectedPCM)
-			var got *Error
-			if !errors.As(err, &got) || got.Status != 502 || !strings.Contains(got.Message, "mono") {
-				t.Fatalf("expected mono error, got %v", err)
-			}
-		})
-	}
-}
-
 func TestTTSSpeechDeltaFormat(t *testing.T) {
 	const (
 		mono   = `{"type":"speech.audio.delta","sample_rate":16000,"channels":1,"audio":"AQI="}`
@@ -203,28 +115,30 @@ func TestTTSSpeechDeltaFormat(t *testing.T) {
 		stereo = `{"type":"speech.audio.delta","sample_rate":16000,"channels":2,"audio":"AQIDBA=="}`
 	)
 	for _, tc := range []struct {
-		name      string
-		header    string
-		events    []string
-		wantRates []int
-		wantError string
+		name           string
+		header, params string
+		events         []string
+		wantRates      []int
+		wantError      string
 	}{
-		{"native rate", "", []string{mono, plain}, []int{16000, 16000}, ""},
-		{"delta overrides header", "24000", []string{mono}, []int{16000}, ""},
-		{"header fallback", "22050", []string{plain}, []int{22050}, ""},
-		{"default", "", []string{plain}, []int{24000}, ""},
-		{"stereo", "", []string{stereo}, nil, "expected mono PCM audio"},
-		{"later stereo", "", []string{mono, stereo}, []int{16000}, "expected mono PCM audio"},
-		{"changed rate", "", []string{plain, mono}, []int{24000}, "TTS sample rate changed mid-stream"},
-		{"invalid rate", "", []string{`{"type":"speech.audio.delta","sample_rate":0,"audio":"AQI="}`}, nil, "invalid TTS sample rate"},
-		{"malformed metadata", "", []string{`{"type":"speech.audio.delta","channels":"two","audio":"AQI="}`}, nil, "invalid TTS audio delta"},
-		{"quoted rate", "", []string{`{"type":"speech.audio.delta","sample_rate":"16000","audio":"AQI="}`}, nil, "invalid TTS audio delta"},
-		{"invalid JSON", "", []string{`{"type":`}, nil, "invalid TTS stream event"},
-		{"unrelated metadata", "", []string{`{"type":"progress","channels":["left","right"],"sample_rate":"auto","audio":{}}`, mono}, []int{16000}, ""},
+		{"native rate", "", "", []string{mono, plain}, []int{16000, 16000}, ""},
+		{"delta overrides header", "24000", "", []string{mono}, []int{16000}, ""},
+		{"header fallback", "22050", "", []string{plain}, []int{22050}, ""},
+		{"media rate", "", "; rate=16000", []string{plain}, []int{16000}, ""},
+		{"header overrides media rate", "22050", "; rate=16000", []string{plain}, []int{22050}, ""},
+		{"default", "", "", []string{plain}, []int{24000}, ""},
+		{"stereo", "", "", []string{stereo}, nil, "expected mono PCM audio"},
+		{"later stereo", "", "", []string{mono, stereo}, []int{16000}, "expected mono PCM audio"},
+		{"changed rate", "", "", []string{plain, mono}, []int{24000}, "TTS sample rate changed mid-stream"},
+		{"invalid rate", "", "", []string{`{"type":"speech.audio.delta","sample_rate":0,"audio":"AQI="}`}, nil, "invalid TTS sample rate"},
+		{"malformed metadata", "", "", []string{`{"type":"speech.audio.delta","channels":"two","audio":"AQI="}`}, nil, "invalid TTS audio delta"},
+		{"quoted rate", "", "", []string{`{"type":"speech.audio.delta","sample_rate":"16000","audio":"AQI="}`}, nil, "invalid TTS audio delta"},
+		{"invalid JSON", "", "", []string{`{"type":`}, nil, "invalid TTS stream event"},
+		{"unrelated metadata", "", "", []string{`{"type":"progress","channels":["left","right"],"sample_rate":"auto","audio":{}}`, mono}, []int{16000}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("Content-Type", "text/event-stream"+tc.params)
 				if tc.header != "" {
 					w.Header().Set("X-Audio-Sample-Rate", tc.header)
 				}
