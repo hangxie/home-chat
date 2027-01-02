@@ -16,7 +16,7 @@ COPY home-chat-linux-${TARGETARCH} /out/home-chat
 
 FROM ${BINARY_SOURCE} AS binary
 
-FROM alpine:3.23
+FROM alpine:3.25
 
 RUN apk add --no-cache ca-certificates \
     && adduser -D -H -u 10001 home-chat
