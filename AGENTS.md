@@ -40,3 +40,4 @@ Start with [setup](README.md) and [design](docs/design.md).
 - Keep PRs short. Explain the problem and fix. Put test details in comments.
 - Only dedicated [release PRs](docs/release.md) bump versions.
 - For release PRs, build an RC, test on devices and publish after merge and approval.
+- Publish release notes only on GitHub Releases. Do not create or update changelog or release notes files in this repository.
